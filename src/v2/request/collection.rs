@@ -5507,6 +5507,7 @@ mod function_struct_field_request_tests {
             .name("obj")
             .max_capacity(10)
             .nullable(true)
+            .external_field("obj")
             .add_field(FieldSchema::new().name("a").data_type(DataType::Int64));
 
         let value = AddCollectionStructFieldRequest::builder()
@@ -5520,6 +5521,7 @@ mod function_struct_field_request_tests {
         let schema = proto.struct_array_field_schema.expect("struct schema");
         assert_eq!(schema.name, "obj");
         assert!(schema.nullable);
+        assert_eq!(schema.external_field, "obj");
     }
 
     #[test]
