@@ -120,13 +120,15 @@ impl ValidationError {
 
 // Keep the SDK's error and telemetry diagnostics stable across tonic versions.
 pub(super) fn format_grpc_status(status: &GrpcError) -> String {
-    format!(
-        "status: {:?}, message: {:?}, details: {:?}, metadata: {:?}",
-        status.code(),
-        status.message(),
-        status.details(),
-        status.metadata()
-    )
+    // Model the user-facing string on tonic's `Display` for `Status`: keep the code and message
+    // only. The raw `details` bytes and low-level `metadata` belong in `Debug`, and the `source`
+    // chain that tonic's `Display` appends is intentionally dropped, so this is a stable subset
+    // of tonic's format rather than an identical copy.
+    let mut formatted = format!("code: '{}'", status.code());
+    if !status.message().is_empty() {
+        formatted.push_str(&format!(", message: {:?}", status.message()));
+    }
+    formatted
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -362,8 +364,12 @@ mod tests {
 
         let message = error.to_string();
         assert!(message.starts_with("gRPC error: "));
-        assert!(message.contains("Unavailable"));
+        assert!(message.contains("currently unavailable"));
         assert!(message.contains("server unavailable"));
+        assert!(
+            !message.contains("details") && !message.contains("metadata"),
+            "the user-facing format must omit raw details and low-level metadata"
+        );
     }
 
     #[test]

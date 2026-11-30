@@ -833,19 +833,34 @@ mod tests {
     }
 
     /// A minimal gRPC server that answers the `Connect` RPC, so the refresh path's
-    /// `wait_for_server` handshake check succeeds for the new primary.
+    /// `wait_for_server` handshake check succeeds for the new primary. When `require_zstd` is
+    /// set, the server negotiates zstd and answers only requests carrying a zstd
+    /// `grpc-encoding` header, proving the client-side compression flag.
     #[derive(Clone, Default)]
-    struct ConnectOnlyMilvus;
+    struct ConnectOnlyMilvus {
+        require_zstd: bool,
+    }
 
     #[tonic::async_trait]
     impl crate::proto::milvus::milvus_service_server::MilvusService for ConnectOnlyMilvus {
         async fn connect(
             &self,
-            _request: tonic::Request<crate::proto::milvus::ConnectRequest>,
+            request: tonic::Request<crate::proto::milvus::ConnectRequest>,
         ) -> std::result::Result<
             tonic::Response<crate::proto::milvus::ConnectResponse>,
             tonic::Status,
         > {
+            if self.require_zstd {
+                let encoding = request
+                    .metadata()
+                    .get("grpc-encoding")
+                    .and_then(|value| value.to_str().ok());
+                if encoding != Some("zstd") {
+                    return Err(tonic::Status::failed_precondition(
+                        "expected a zstd grpc-encoding header",
+                    ));
+                }
+            }
             Ok(tonic::Response::new(
                 crate::proto::milvus::ConnectResponse {
                     status: Some(crate::proto::common::Status {
@@ -859,23 +874,30 @@ mod tests {
     }
 
     /// Binds a gRPC server that answers the `Connect` RPC, so the refresh path's
-    /// `wait_for_server` handshake succeeds for the new primary.
+    /// `wait_for_server` handshake succeeds for the new primary. When `zstd` is true, the
+    /// server negotiates zstd, requiring every incoming request to carry a zstd `grpc-encoding`
+    /// header so the client-side compression flag is verified on the handshake.
     struct ReachableEndpoint {
         endpoint: String,
         _accept_task: tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
     }
 
     impl ReachableEndpoint {
-        async fn start() -> Self {
+        async fn start(zstd: bool) -> Self {
             use crate::proto::milvus::milvus_service_server::MilvusServiceServer;
             use tokio_stream::wrappers::TcpListenerStream;
+            use tonic::codec::CompressionEncoding::Zstd;
             use tonic::transport::Server;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind reachable endpoint");
             let endpoint = listener.local_addr().expect("listener address").to_string();
+            let mut service = MilvusServiceServer::new(ConnectOnlyMilvus { require_zstd: zstd });
+            if zstd {
+                service = service.accept_compressed(Zstd).send_compressed(Zstd);
+            }
             let server = Server::builder()
-                .add_service(MilvusServiceServer::new(ConnectOnlyMilvus))
+                .add_service(service)
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                     std::future::pending::<()>().await
                 });
@@ -927,7 +949,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_connection_rebuilds_the_primary_channel_and_commits_credentials() {
-        let endpoint = ReachableEndpoint::start().await;
+        let endpoint = ReachableEndpoint::start(false).await;
         let config = StdArc::new(RwLock::new(
             super::super::ConnectConfig::new()
                 .uri("http://global:19530")
@@ -983,7 +1005,7 @@ mod tests {
         // The failover path must fire the shared telemetry wake Notify so a running heartbeat
         // probes the replacement transport immediately instead of keeping the retired endpoint's
         // UNIMPLEMENTED backoff alive.
-        let endpoint = ReachableEndpoint::start().await;
+        let endpoint = ReachableEndpoint::start(false).await;
         let config = StdArc::new(RwLock::new(
             super::super::ConnectConfig::new().uri("http://global:19530"),
         ));
@@ -1033,6 +1055,50 @@ mod tests {
         assert!(
             notified.is_ok(),
             "rebuild_to did not fire the telemetry wake notify"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_to_preserves_zstd_compression_on_the_rebuilt_channel() {
+        // The failover rebuild must keep the configured zstd compression flag: `build_services`
+        // only succeeds when the Connect handshake carries a zstd `grpc-encoding` header, so a
+        // regression that drops the flag would leave `rebuild_to` keeping the previous primary.
+        let endpoint = ReachableEndpoint::start(true).await;
+        let mut zstd_config = super::super::ConnectConfig::new().uri("http://global:19530");
+        zstd_config.set_zstd_compression(true);
+        let config = StdArc::new(RwLock::new(zstd_config));
+        let database = Arc::new(RwLock::new("default".to_owned()));
+        let database_explicit = Arc::new(AtomicBool::new(false));
+        let current_config = config.read().clone();
+        let topology = parse_topology_response(&topology_body_with_primary(&endpoint.endpoint, 1))
+            .expect("initial topology");
+        let service = Arc::new(RwLock::new(
+            build_services(
+                &cluster_endpoint_uri(&endpoint.endpoint, &current_config)
+                    .expect("initial primary uri"),
+                &current_config,
+                &database,
+                &database_explicit,
+                0,
+            )
+            .await
+            .expect("build initial service"),
+        ));
+        let cluster = StdArc::new(GlobalCluster::new(
+            "http://global:19530".into(),
+            Arc::clone(&config),
+            database,
+            database_explicit,
+            service,
+            topology,
+            StdArc::new(Notify::new()),
+        ));
+
+        assert!(
+            cluster
+                .rebuild_to(&endpoint.endpoint, &current_config)
+                .await,
+            "rebuild_to must complete the zstd Connect handshake on the rebuilt channel"
         );
     }
 
@@ -1439,7 +1505,7 @@ mod tests {
             "host-a:19530"
         );
 
-        let reachable = ReachableEndpoint::start().await;
+        let reachable = ReachableEndpoint::start(false).await;
         server.set_body(&topology_body_with_primary(&reachable.endpoint, 2));
         global.refresh().await;
 
@@ -1495,7 +1561,7 @@ mod tests {
             "host-a:19530"
         );
 
-        let reachable = ReachableEndpoint::start().await;
+        let reachable = ReachableEndpoint::start(false).await;
         server.set_body(&topology_body_with_primary(&reachable.endpoint, 2));
         global.on_unavailable().await;
 
@@ -1575,7 +1641,7 @@ mod tests {
 
         // The first on_unavailable triggers a real fetch; a second call within the debounce window
         // must skip the fetch entirely and keep the cached topology.
-        let reachable = ReachableEndpoint::start().await;
+        let reachable = ReachableEndpoint::start(false).await;
         server.set_body(&topology_body_with_primary(&reachable.endpoint, 2));
         global.on_unavailable().await;
         assert_eq!(
@@ -1599,7 +1665,7 @@ mod tests {
         let global = test_global_cluster(&server, PRIMARY_A_BODY).await;
 
         // A background refresh commits a newer topology pointing at a reachable new primary.
-        let newer = ReachableEndpoint::start().await;
+        let newer = ReachableEndpoint::start(false).await;
         server.set_body(&topology_body_with_primary(&newer.endpoint, 3));
         global.refresh().await;
         assert_eq!(global.topology().version(), 3);
@@ -1629,8 +1695,8 @@ mod tests {
         // Two concurrent apply_topology calls: one for v2 primary Y, one for v3 primary Z. The
         // apply_lock serializes them, so whichever runs second wins and the slower rebuild cannot
         // install the older primary's channel after the newer topology is committed.
-        let primary_y = ReachableEndpoint::start().await;
-        let primary_z = ReachableEndpoint::start().await;
+        let primary_y = ReachableEndpoint::start(false).await;
+        let primary_z = ReachableEndpoint::start(false).await;
         let topology_y =
             parse_topology_response(&topology_body_with_primary(&primary_y.endpoint, 2))
                 .expect("topology v2");
@@ -1662,7 +1728,7 @@ mod tests {
         let global = test_global_cluster(&server, PRIMARY_A_BODY).await;
 
         // A background refresh first commits a newer topology pointing at a reachable primary.
-        let primary_v3 = ReachableEndpoint::start().await;
+        let primary_v3 = ReachableEndpoint::start(false).await;
         server.set_body(&topology_body_with_primary(&primary_v3.endpoint, 3));
         global.refresh().await;
         assert_eq!(global.topology().version(), 3);
@@ -1670,7 +1736,7 @@ mod tests {
         // The global REST service restarts and resets its version counter to 1 while advertising a
         // different reachable primary. A strict `>` guard would discard this forever and pin the
         // client to the old primary; the changed primary must still trigger failover.
-        let primary_reset = ReachableEndpoint::start().await;
+        let primary_reset = ReachableEndpoint::start(false).await;
         server.set_body(&topology_body_with_primary(&primary_reset.endpoint, 1));
         global.refresh().await;
 
@@ -1751,7 +1817,7 @@ mod tests {
         );
 
         // A concurrent refresh commits a newer primary pointing at a reachable endpoint.
-        let newer = ReachableEndpoint::start().await;
+        let newer = ReachableEndpoint::start(false).await;
         let newer_topology =
             parse_topology_response(&topology_body_with_primary(&newer.endpoint, 2))
                 .expect("newer topology");

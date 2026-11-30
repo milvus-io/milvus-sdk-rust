@@ -2587,7 +2587,7 @@ mod tests {
             .last_heartbeat_error()
             .expect("unimplemented heartbeat error")
             .to_lowercase()
-            .contains("unimplemented"));
+            .contains("not implemented"));
         assert_eq!(
             telemetry.inner.next_heartbeat_delay(),
             Duration::from_millis(10)

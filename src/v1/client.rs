@@ -16,6 +16,7 @@
 
 pub use crate::proto::common::ConsistencyLevel;
 use crate::proto::milvus::milvus_service_client::MilvusServiceClient;
+use crate::proto::MAX_MESSAGE_SIZE;
 use crate::v1::collection::CollectionCache;
 use crate::v1::config::RPC_TIMEOUT;
 use crate::v1::error::{Error, Result};
@@ -201,7 +202,9 @@ impl Client {
 
         let channel = dst.connect().await?;
 
-        let client = MilvusServiceClient::with_interceptor(channel.clone(), combined_interceptor);
+        let client = MilvusServiceClient::with_interceptor(channel.clone(), combined_interceptor)
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE);
 
         Ok(Self {
             client: client.clone(),

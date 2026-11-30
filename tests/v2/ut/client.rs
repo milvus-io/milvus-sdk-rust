@@ -162,7 +162,7 @@ async fn zstd_handshake_reports_unsupported_peer() {
 }
 
 #[tokio::test]
-async fn zstd_reply_respects_the_default_decoded_size_limit() {
+async fn zstd_reply_accepts_payloads_above_the_old_4_mib_default() {
     let mock = MockMilvus::default();
     let (uri, server) = start_zstd_server(mock.clone()).await;
     let client = ClientV2::new(&ConnectConfig::new().uri(uri).zstd_compression(true))
@@ -179,16 +179,12 @@ async fn zstd_reply_respects_the_default_decoded_size_limit() {
     let response = client.list_running_requests(request.clone()).await.unwrap();
     assert_eq!(response.requests()[0].get_expr(), row.expr);
 
-    // The expression is returned as metadata and is never evaluated.
+    // The SDK raises the decoded-message limit to 2 GB (matching the Java and C++ SDKs), so
+    // a zstd reply that previously exceeded tonic's 4 MiB default is now accepted.
     row.expr = "x".repeat(4 * 1024 * 1024 + 1);
     mock.set_running_requests(vec![row]);
-    let error = client.list_running_requests(request).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::Grpc(status)
-            if status.code() == tonic::Code::ResourceExhausted
-                && status.message().contains("decompress")),
-        "{error:?}"
-    );
+    let response = client.list_running_requests(request).await.unwrap();
+    assert_eq!(response.requests()[0].get_expr().len(), 4 * 1024 * 1024 + 1);
     assert_eq!(mock.call_count("list_running_requests"), 2);
     server.abort();
 }
