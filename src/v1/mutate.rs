@@ -400,6 +400,7 @@ mod tests {
             insert_cnt: 10,
             delete_cnt: 0,
             upsert_cnt: 0,
+            update_cnt: 0,
             timestamp: 0,
         };
 
@@ -424,6 +425,7 @@ mod tests {
             insert_cnt: 0,
             delete_cnt: 0,
             upsert_cnt: 0,
+            update_cnt: 0,
             timestamp: 0,
         };
 

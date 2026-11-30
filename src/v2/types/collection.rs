@@ -846,6 +846,7 @@ pub struct StructFieldSchema {
     pub(crate) fields: Vec<FieldSchema>,
     pub(crate) nullable: bool,
     pub(crate) type_params: HashMap<String, String>,
+    pub(crate) external_field: String,
 }
 
 impl StructFieldSchema {
@@ -858,6 +859,7 @@ impl StructFieldSchema {
             fields: Vec::new(),
             nullable: false,
             type_params: HashMap::new(),
+            external_field: String::new(),
         }
     }
 
@@ -988,6 +990,34 @@ impl StructFieldSchema {
         self
     }
 
+    /// Sets the external field mapping name and returns the updated value.
+    ///
+    /// For external collections this maps the struct field to the named source
+    /// Struct column in the external data source; the server matches each
+    /// sub-field's name within that column. Empty when unset.
+    pub fn external_field(mut self, value: impl Into<String>) -> Self {
+        self.external_field = value.into();
+        self
+    }
+
+    /// Sets the external field mapping name and returns this value for further mutation.
+    ///
+    /// For external collections this maps the struct field to the named source
+    /// Struct column in the external data source; the server matches each
+    /// sub-field's name within that column. Empty when unset.
+    pub fn set_external_field(&mut self, value: impl Into<String>) -> &mut Self {
+        self.external_field = value.into();
+        self
+    }
+
+    /// Returns the external field mapping name.
+    ///
+    /// For external collections this is the source Struct column the struct
+    /// field maps to; empty when unset.
+    pub fn get_external_field(&self) -> &str {
+        &self.external_field
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
             return Err(Error::validation(
@@ -1113,6 +1143,7 @@ impl StructFieldSchema {
                 })
                 .collect(),
             nullable,
+            external_field: self.external_field,
             ..Default::default()
         })
     }
@@ -1171,6 +1202,7 @@ impl StructFieldSchema {
                 .into_iter()
                 .map(|pair| (pair.key, pair.value))
                 .collect(),
+            external_field: value.external_field,
             fields: value
                 .fields
                 .into_iter()
@@ -2703,6 +2735,7 @@ mod collection_schema_tests {
             .name("items")
             .description("nested item data")
             .max_capacity(32)
+            .external_field("id")
             .add_field(
                 FieldSchema::new()
                     .name("label")
@@ -2723,6 +2756,7 @@ mod collection_schema_tests {
         let proto_struct = &proto.struct_array_fields[0];
         assert_eq!(proto_struct.name, "items");
         assert_eq!(proto_struct.description, "nested item data");
+        assert_eq!(proto_struct.external_field, "id");
         assert_eq!(proto_struct.fields.len(), 2);
 
         let scalar = &proto_struct.fields[0];
@@ -3894,6 +3928,31 @@ mod constructor_value_tests {
         assert_eq!(value.get_max_capacity().to_owned(), 0);
         assert!(value.get_fields().is_empty());
         assert!(value.get_type_params().is_empty());
+        assert!(value.get_external_field().is_empty());
+    }
+
+    #[test]
+    fn struct_field_schema_external_field_accessors_and_round_trip() {
+        let mut value = StructFieldSchema::new()
+            .name("items")
+            .max_capacity(8)
+            .add_field(
+                FieldSchema::new()
+                    .name("label")
+                    .data_type(DataType::VarChar)
+                    .max_length(128),
+            );
+        value.set_external_field("id");
+        assert_eq!(value.get_external_field(), "id");
+        assert_eq!(
+            value.clone().external_field("vector").get_external_field(),
+            "vector"
+        );
+
+        let value = value.external_field("id");
+        let proto = value.clone().into_proto().unwrap();
+        assert_eq!(proto.external_field, "id");
+        assert_eq!(StructFieldSchema::from_proto(proto).unwrap(), value);
     }
 
     #[test]
