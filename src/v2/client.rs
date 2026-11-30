@@ -44,7 +44,7 @@
 
 use crate::proto::milvus::client_telemetry_service_client::ClientTelemetryServiceClient;
 use crate::proto::milvus::milvus_service_client::MilvusServiceClient;
-use crate::proto::{common, milvus};
+use crate::proto::{common, milvus, MAX_MESSAGE_SIZE};
 use crate::v2::error::{Error, Result};
 use crate::v2::types::{is_global_endpoint, ConnectConfig, RetryConfig};
 use parking_lot::RwLock;
@@ -173,8 +173,12 @@ fn service_bundle(
     generation: TransportGeneration,
     zstd_compression: bool,
 ) -> ServiceBundle {
-    let mut milvus = MilvusServiceClient::with_interceptor(channel.clone(), interceptor.clone());
-    let mut telemetry = ClientTelemetryServiceClient::with_interceptor(channel, interceptor);
+    let mut milvus = MilvusServiceClient::with_interceptor(channel.clone(), interceptor.clone())
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE);
+    let mut telemetry = ClientTelemetryServiceClient::with_interceptor(channel, interceptor)
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE);
     if zstd_compression {
         let zstd = tonic::codec::CompressionEncoding::Zstd;
         milvus = milvus.send_compressed(zstd).accept_compressed(zstd);

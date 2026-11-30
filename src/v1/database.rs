@@ -51,6 +51,7 @@
 
 use crate::proto::common::{KeyValuePair, MsgBase, MsgType};
 use crate::proto::milvus::milvus_service_client::MilvusServiceClient;
+use crate::proto::MAX_MESSAGE_SIZE;
 use crate::v1::client::{Client, CombinedInterceptor, DbInterceptor};
 use crate::v1::collection::CollectionCache;
 use crate::v1::error::status_to_result;
@@ -586,7 +587,9 @@ impl Client {
         };
 
         let new_client =
-            MilvusServiceClient::with_interceptor(self.channel.clone(), combined_interceptor);
+            MilvusServiceClient::with_interceptor(self.channel.clone(), combined_interceptor)
+                .max_decoding_message_size(MAX_MESSAGE_SIZE)
+                .max_encoding_message_size(MAX_MESSAGE_SIZE);
         self.client = new_client.clone();
         self.collection_cache = CollectionCache::with_shared_state(
             new_client,

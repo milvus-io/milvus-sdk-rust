@@ -14,6 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// Maximum gRPC message size for a single request/response, matching the Java and C++ SDKs
+/// (2GB; `Integer.MAX_VALUE` / `grpc::ChannelArguments::SetMax*MessageSize(-1)`).
+pub(crate) const MAX_MESSAGE_SIZE: usize = i32::MAX as usize;
+
 pub mod common {
     #![allow(rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags)]
     include!(concat!(env!("OUT_DIR"), "/milvus.proto.common.rs"));

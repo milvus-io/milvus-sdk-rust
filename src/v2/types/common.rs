@@ -3096,6 +3096,11 @@ impl Default for TelemetryConfig {
 ///////////////////////////////////////////////////////////////////////////////
 /// Connection settings used to create a ClientV2.
 ///
+/// gRPC message-size limits are fixed at 2GB (`i32::MAX`) per message and are not configurable,
+/// matching the Java and C++ SDKs. The receive path therefore buffers and decompresses up to 2GB
+/// for a single response, so large replies from the server can raise client memory use; bound or
+/// filter result sizes on the server when memory is a concern.
+///
 /// ```
 /// use milvus::v2::ConnectConfig;
 ///
