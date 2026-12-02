@@ -430,8 +430,21 @@ impl QueryRequestBuilder {
     }
 
     /// Sets the extra params and returns the updated value.
+    ///
+    /// Keys are forwarded as `query_params` on the underlying query RPC without
+    /// validation. Values configured through the typed setters (`limit`, `offset`,
+    /// `ignore_growing`, `timezone`, `order_by_fields`, `group_by_fields`) take
+    /// precedence for the same key.
     pub fn extra_params(mut self, value: HashMap<String, String>) -> Self {
         self.value.extra_params = value;
+        self
+    }
+
+    /// Adds one extra param and returns the updated value.
+    ///
+    /// See [`Self::extra_params`] for the passthrough and precedence semantics.
+    pub fn add_extra_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.value.extra_params.insert(key.into(), value.into());
         self
     }
 
@@ -476,6 +489,7 @@ pub struct GetRequest {
     pub(crate) ids: Ids,
     pub(crate) output_fields: Vec<String>,
     pub(crate) consistency_level: Option<ConsistencyLevel>,
+    pub(crate) extra_params: HashMap<String, String>,
     pub(crate) rls_principal: Option<String>,
     pub(crate) skip_rls: bool,
 }
@@ -489,6 +503,7 @@ impl GetRequest {
             ids: Default::default(),
             output_fields: Default::default(),
             consistency_level: Default::default(),
+            extra_params: Default::default(),
             rls_principal: Default::default(),
             skip_rls: Default::default(),
         }
@@ -536,6 +551,11 @@ impl GetRequest {
         self.consistency_level
     }
 
+    /// Returns the extra params.
+    pub fn extra_params(&self) -> &HashMap<String, String> {
+        &self.extra_params
+    }
+
     /// Returns the row-level security principal name.
     pub fn rls_principal(&self) -> &Option<String> {
         &self.rls_principal
@@ -566,7 +586,15 @@ impl GetRequest {
             partition_names: self.partition_names,
             travel_timestamp: 0,
             guarantee_timestamp,
-            query_params: Vec::new(),
+            query_params: self
+                .extra_params
+                .into_iter()
+                .map(|(key, value)| common::KeyValuePair {
+                    key,
+                    value,
+                    ..Default::default()
+                })
+                .collect(),
             not_return_all_meta: false,
             consistency_level: self
                 .consistency_level
@@ -625,6 +653,24 @@ impl GetRequestBuilder {
     /// Sets the consistency level and returns the updated value.
     pub fn consistency_level(mut self, value: ConsistencyLevel) -> Self {
         self.value.consistency_level = Some(value);
+        self
+    }
+
+    /// Sets the extra params and returns the updated value.
+    ///
+    /// Keys are forwarded verbatim as `query_params` on the underlying query RPC with
+    /// no validation and no override by this SDK; the server interprets unrecognized
+    /// keys. To set consistency on the request use [`Self::consistency_level`] instead.
+    pub fn extra_params(mut self, value: HashMap<String, String>) -> Self {
+        self.value.extra_params = value;
+        self
+    }
+
+    /// Adds one extra param and returns the updated value.
+    ///
+    /// See [`Self::extra_params`] for the verbatim passthrough semantics.
+    pub fn add_extra_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.value.extra_params.insert(key.into(), value.into());
         self
     }
 
@@ -1367,8 +1413,21 @@ impl SearchRequestBuilder {
     }
 
     /// Sets the extra params and returns the updated value.
+    ///
+    /// Keys are forwarded as `search_params` on the underlying search RPC. Reserved
+    /// keys (`params`, `topk`, `anns_field`, `metric_type`, `round_decimal`,
+    /// `order_by_fields`) are rejected at [`Self::build`]; keys managed by the typed
+    /// setters are overwritten during conversion.
     pub fn extra_params(mut self, value: HashMap<String, String>) -> Self {
         self.value.extra_params = value;
+        self
+    }
+
+    /// Adds one extra param and returns the updated value.
+    ///
+    /// See [`Self::extra_params`] for the reserved-key and precedence semantics.
+    pub fn add_extra_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.value.extra_params.insert(key.into(), value.into());
         self
     }
 
@@ -1640,8 +1699,21 @@ impl SubSearchRequestBuilder {
     }
 
     /// Sets the extra params and returns the updated value.
+    ///
+    /// Keys are forwarded as `search_params` on the underlying sub-search RPC.
+    /// Reserved keys (`params`, `topk`, `anns_field`, `metric_type`, `round_decimal`,
+    /// `order_by_fields`) are rejected at [`Self::build`]; keys managed by the typed
+    /// setters are overwritten during conversion.
     pub fn extra_params(mut self, value: HashMap<String, String>) -> Self {
         self.value.extra_params = value;
+        self
+    }
+
+    /// Adds one extra param and returns the updated value.
+    ///
+    /// See [`Self::extra_params`] for the reserved-key and precedence semantics.
+    pub fn add_extra_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.value.extra_params.insert(key.into(), value.into());
         self
     }
 
@@ -1996,8 +2068,21 @@ impl HybridSearchRequestBuilder {
     }
 
     /// Sets the extra params and returns the updated value.
+    ///
+    /// Keys are forwarded as `rank_params` on the underlying hybrid-search RPC.
+    /// Reserved keys (`params`, `topk`, `anns_field`, `metric_type`, `round_decimal`,
+    /// `order_by_fields`) are rejected at [`Self::build`]; keys managed by the typed
+    /// setters are overwritten during conversion.
     pub fn extra_params(mut self, value: HashMap<String, String>) -> Self {
         self.value.extra_params = value;
+        self
+    }
+
+    /// Adds one extra param and returns the updated value.
+    ///
+    /// See [`Self::extra_params`] for the reserved-key and precedence semantics.
+    pub fn add_extra_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.value.extra_params.insert(key.into(), value.into());
         self
     }
 
@@ -3870,6 +3955,7 @@ mod builder_value_tests {
         let expected_ids: Ids = Default::default();
         let expected_output_fields: Vec<String> = Default::default();
         let expected_consistency_level: Option<ConsistencyLevel> = None;
+        let expected_extra_params: HashMap<String, String> = Default::default();
 
         assert_eq!(value.database_name().to_owned(), expected_database_name);
         assert_eq!(value.collection_name().to_owned(), expected_collection_name);
@@ -3880,6 +3966,7 @@ mod builder_value_tests {
             value.consistency_level().to_owned(),
             expected_consistency_level
         );
+        assert_eq!(value.extra_params().to_owned(), expected_extra_params);
     }
 
     #[test]
@@ -3890,6 +3977,7 @@ mod builder_value_tests {
         let ids = Ids::VarChar(vec!["id".to_owned()]);
         let output_fields = vec!["output_fields-value".to_owned()];
         let consistency_level = ConsistencyLevel::Strong;
+        let extra_params = HashMap::from([("key".to_owned(), "value".to_owned())]);
         let value = GetRequest::builder()
             .database_name(database_name.clone())
             .collection_name(collection_name.clone())
@@ -3897,6 +3985,7 @@ mod builder_value_tests {
             .ids(ids.clone())
             .output_fields(output_fields.clone())
             .consistency_level(consistency_level.clone())
+            .extra_params(extra_params.clone())
             .build()
             .expect("valid request");
 
@@ -3909,6 +3998,90 @@ mod builder_value_tests {
             value.consistency_level().to_owned(),
             Some(consistency_level)
         );
+        assert_eq!(value.extra_params().to_owned(), extra_params);
+    }
+
+    #[test]
+    fn get_request_forwards_extra_params_to_query_params() {
+        let value = GetRequest::builder()
+            .collection_name("books")
+            .ids(Ids::Int64(vec![1]))
+            .extra_params(HashMap::from([
+                ("timezone".to_owned(), "Asia/Shanghai".to_owned()),
+                ("time_fields".to_owned(), "year, month, day".to_owned()),
+            ]))
+            .build()
+            .expect("valid request");
+        let proto = value.into_proto("default", "id", 0).expect("encode get");
+        let params: HashMap<&str, &str> = proto
+            .query_params
+            .iter()
+            .map(|pair| (pair.key.as_str(), pair.value.as_str()))
+            .collect();
+        assert_eq!(params.get("timezone"), Some(&"Asia/Shanghai"));
+        assert_eq!(params.get("time_fields"), Some(&"year, month, day"));
+    }
+
+    #[test]
+    fn dql_builders_support_add_extra_param() {
+        let expected: HashMap<String, String> = HashMap::from([
+            ("ef".to_owned(), "64".to_owned()),
+            ("k".to_owned(), "v".to_owned()),
+        ]);
+
+        let query = QueryRequest::builder()
+            .collection_name("books")
+            .extra_params(HashMap::from([("ef".to_owned(), "64".to_owned())]))
+            .add_extra_param("k", "v")
+            .build()
+            .expect("valid request");
+        assert_eq!(query.extra_params().to_owned(), expected);
+        let query_proto = query.into_proto("default", None, 1).expect("encode query");
+        let query_params: HashMap<&str, &str> = query_proto
+            .query_params
+            .iter()
+            .map(|pair| (pair.key.as_str(), pair.value.as_str()))
+            .collect();
+        assert_eq!(query_params.get("ef"), Some(&"64"));
+        assert_eq!(query_params.get("k"), Some(&"v"));
+
+        let get = GetRequest::builder()
+            .collection_name("books")
+            .ids(Ids::Int64(vec![1]))
+            .extra_params(HashMap::from([("ef".to_owned(), "64".to_owned())]))
+            .add_extra_param("k", "v")
+            .build()
+            .expect("valid request");
+        assert_eq!(get.extra_params().to_owned(), expected);
+
+        let search = SearchRequest::builder()
+            .collection_name("books")
+            .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+            .extra_params(HashMap::from([("ef".to_owned(), "64".to_owned())]))
+            .add_extra_param("k", "v")
+            .build()
+            .expect("valid request");
+        assert_eq!(search.extra_params().to_owned(), expected);
+
+        let sub = SubSearchRequest::builder()
+            .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+            .extra_params(HashMap::from([("ef".to_owned(), "64".to_owned())]))
+            .add_extra_param("k", "v")
+            .build()
+            .expect("valid request");
+        assert_eq!(sub.extra_params().to_owned(), expected);
+
+        let hybrid = HybridSearchRequest::builder()
+            .collection_name("books")
+            .sub_requests(vec![SubSearchRequest::builder()
+                .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+                .build()
+                .expect("valid request")])
+            .extra_params(HashMap::from([("ef".to_owned(), "64".to_owned())]))
+            .add_extra_param("k", "v")
+            .build()
+            .expect("valid request");
+        assert_eq!(hybrid.extra_params().to_owned(), expected);
     }
 
     #[test]
