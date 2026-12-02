@@ -160,5 +160,7 @@ Milvus server.
 
 - Commit with `git commit -sm '<message>'` so every commit carries a Signed-off-by trailer.
 - Each PR must contain exactly **one** commit (squash before merging).
+- Do not modify `CHANGELOG.md` during ordinary implementation work; update it only in a
+  release-preparation PR (together with the version bump).
 - Examples and system tests must clean up resources they create; prefer unique names in concurrent
   tests.
