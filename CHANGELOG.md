@@ -1,5 +1,27 @@
 # Changelog
 
+## milvus-sdk-rust 3.0.5 (2026-12-02)
+
+### Feature
+
+- Support zstd compression on V2 gRPC connections via `ConnectConfig::zstd_compression(true)`;
+  rebuilt channels keep the setting. The generated-protobuf/transport family moved to
+  prost 0.14 / tonic 0.14.5 — applications using SDK-generated proto or tonic types directly
+  should align with those versions
+- Make the process-wide collection-timestamp cache LRU-bounded (default 4,096 entries, matching
+  pymilvus) and expose `CacheConfig::set_capacity` to tune the bound
+- Support `external_field` mapping on `StructFieldSchema` for external collections
+- DQL requests (`GetRequest`, `QueryRequest`, `SearchRequest`, `SubSearchRequest`,
+  `HybridSearchRequest`) accept `extra_params` forwarded to the underlying RPC's
+  `query_params` / `search_params` / `rank_params`, and every DQL request builder gains a
+  singular `add_extra_param(key, value)` method
+
+### Bug
+
+- Raise the gRPC message size limit to 2 GB to match the Java/C++ SDKs; large query/search/
+  insert payloads previously failed with `RESOURCE_EXHAUSTED` under tonic's default 4 MiB
+  receive cap
+
 ## milvus-sdk-rust 3.0.4 (2026-11-17)
 
 ### Feature
