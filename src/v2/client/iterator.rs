@@ -678,9 +678,13 @@ impl SearchIteratorV2 {
                 }
                 let mut raw = rpc_with_retry!(self.client, search, request.clone())?;
                 status_to_result(&raw.status)?;
-                let (iterator_token, iterator_bound) = {
+                let (iterator_token, iterator_bound, iterator_cursor) = {
                     let iterator = search_iterator_v2_metadata(&raw)?;
-                    (iterator.token.clone(), iterator.last_bound)
+                    (
+                        iterator.token.clone(),
+                        iterator.last_bound,
+                        iterator.cursor.clone(),
+                    )
                 };
                 let next_token = self.token.clone().unwrap_or(iterator_token);
                 set_search_extra_param(
@@ -688,6 +692,15 @@ impl SearchIteratorV2 {
                     "search_iter_last_bound",
                     &format_iterator_bound(iterator_bound),
                 );
+                if !iterator_cursor.is_empty() {
+                    set_search_extra_param(
+                        &mut request.search_params,
+                        "search_iter_cursor",
+                        &iterator_cursor,
+                    );
+                } else {
+                    remove_search_extra_param(&mut request.search_params, "search_iter_cursor");
+                }
                 if search_iterator_result_count(&raw) == Some(0) {
                     trace_debug!(target: "milvus_sdk::iterator", kind = "search_v2", "token-based search iterator reached end of results");
                     exhausted = true;
@@ -1548,6 +1561,19 @@ fn set_search_extra_param(params: &mut Vec<common::KeyValuePair>, key: &str, val
     );
 }
 
+fn remove_search_extra_param(params: &mut Vec<common::KeyValuePair>, key: &str) {
+    remove_param(params, key);
+    if let Some(param) = params.iter_mut().find(|param| param.key == "params") {
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&param.value) {
+            if let Some(nested) = value.as_object_mut() {
+                if nested.remove(key).is_some() {
+                    param.value = value.to_string();
+                }
+            }
+        }
+    }
+}
+
 fn set_search_numeric_param(params: &mut Vec<common::KeyValuePair>, key: &str, value: f64) {
     set_param(params, key, value.to_string());
     let mut nested = params
@@ -1897,9 +1923,9 @@ fn field_row_count(field: &schema::FieldData) -> usize {
 mod search_iterator_v2_tests {
     use super::{
         format_iterator_bound, hybrid_timestamp_from_millis, is_element_filter_expr,
-        query_proto_boundary_cursor, search_iterator_result_count, search_iterator_v2_metadata,
-        set_search_extra_param, set_search_numeric_param, validate_search_iterator_input,
-        validate_search_iterator_range, LegacyFilteredIds,
+        query_proto_boundary_cursor, remove_search_extra_param, search_iterator_result_count,
+        search_iterator_v2_metadata, set_search_extra_param, set_search_numeric_param,
+        validate_search_iterator_input, validate_search_iterator_range, LegacyFilteredIds,
     };
     use crate::proto::{common, milvus, schema};
     use crate::v2::request::dql::{SearchRequest, SearchVectors};
@@ -2067,6 +2093,51 @@ mod search_iterator_v2_tests {
             .expect("nested search parameters");
         assert_eq!(nested["nprobe"], "16");
         assert_eq!(nested["search_iter_v2"], "True");
+    }
+
+    #[test]
+    fn remove_search_extra_param_removes_top_level_and_nested_json() {
+        let mut params = vec![common::KeyValuePair {
+            key: "params".into(),
+            value: r#"{"nprobe":"16"}"#.into(),
+            ..Default::default()
+        }];
+        set_search_extra_param(&mut params, "search_iter_cursor", "c1:page1");
+        remove_search_extra_param(&mut params, "search_iter_cursor");
+
+        assert!(!params.iter().any(|param| param.key == "search_iter_cursor"));
+        let nested = params
+            .iter()
+            .find(|param| param.key == "params")
+            .and_then(|param| serde_json::from_str::<serde_json::Value>(&param.value).ok())
+            .expect("nested search parameters");
+        assert_eq!(nested["nprobe"], "16");
+        assert!(nested.get("search_iter_cursor").is_none());
+
+        let mut without_params = vec![common::KeyValuePair {
+            key: "search_iter_cursor".into(),
+            value: "c1:page1".into(),
+            ..Default::default()
+        }];
+        remove_search_extra_param(&mut without_params, "search_iter_cursor");
+        assert!(without_params.is_empty());
+
+        let mut malformed_params = vec![
+            common::KeyValuePair {
+                key: "search_iter_cursor".into(),
+                value: "c1:page1".into(),
+                ..Default::default()
+            },
+            common::KeyValuePair {
+                key: "params".into(),
+                value: "not-json".into(),
+                ..Default::default()
+            },
+        ];
+        remove_search_extra_param(&mut malformed_params, "search_iter_cursor");
+        assert_eq!(malformed_params.len(), 1);
+        assert_eq!(malformed_params[0].key, "params");
+        assert_eq!(malformed_params[0].value, "not-json");
     }
 
     #[test]
