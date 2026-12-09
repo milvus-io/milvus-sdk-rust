@@ -1,5 +1,14 @@
 # Changelog
 
+## milvus-sdk-rust 3.0.6 (2026-12-09)
+
+### Feature
+
+- Forward `SearchIteratorV2Results.cursor` via `search_iter_cursor` on every v2 search iterator
+  page while keeping `search_iter_id` (the session token) unchanged, so server-side cursor-based
+  paging resumes across batches; stale `search_iter_cursor` is pruned from both top-level search
+  params and nested `"params"` JSON when the server returns an empty cursor
+
 ## milvus-sdk-rust 3.0.5 (2026-12-02)
 
 ### Feature
