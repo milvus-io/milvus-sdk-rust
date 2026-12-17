@@ -17,6 +17,7 @@
 
 //! Client-side operation telemetry, heartbeat delivery, and server commands.
 
+use super::otel;
 use super::SharedServices;
 use crate::proto::{common, milvus};
 use crate::v2::error::status_to_result;
@@ -580,12 +581,25 @@ impl ClientTelemetry {
         operation: &'static str,
         collection: impl Into<String>,
     ) -> TelemetryOperationGuard {
+        let collection = collection.into();
+        let scope = otel::OperationScope::start(operation, &collection);
+        // With a consumer-facing OpenTelemetry scope active, the operation's trace id is the span's
+        // trace id so SDK telemetry records, gRPC metadata, and the host application's distributed
+        // trace all share one id. Without one, fall back to the caller-supplied `client_request_id`.
+        #[cfg(feature = "otel")]
+        let request_id = scope
+            .as_ref()
+            .map(|scope| scope.active_trace().trace_id().to_owned())
+            .unwrap_or_else(current_telemetry_trace_id);
+        #[cfg(not(feature = "otel"))]
+        let request_id = current_telemetry_trace_id();
         TelemetryOperationGuard {
             telemetry: self.clone(),
             operation,
-            collection: collection.into(),
-            request_id: current_telemetry_trace_id(),
+            collection,
+            request_id,
             started: Instant::now(),
+            otel: scope,
         }
     }
 }
@@ -596,10 +610,23 @@ pub(super) struct TelemetryOperationGuard {
     collection: String,
     request_id: String,
     started: Instant,
+    otel: Option<otel::OperationScope>,
 }
 
 impl TelemetryOperationGuard {
-    pub(super) fn finish<T>(&self, result: &crate::v2::error::Result<T>) {
+    /// Runs the operation body with the OpenTelemetry span's context current, so the gRPC
+    /// interceptor injects matching W3C trace headers on every RPC attempt.
+    pub(super) async fn run<F>(&self, future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        match &self.otel {
+            Some(scope) => scope.wrap(future).await,
+            None => future.await,
+        }
+    }
+
+    pub(super) fn finish<T>(&mut self, result: &crate::v2::error::Result<T>) {
         self.telemetry.inner.record_operation(
             self.operation,
             &self.collection,
@@ -607,6 +634,9 @@ impl TelemetryOperationGuard {
             self.started.elapsed(),
             result.as_ref().err().map(ToString::to_string),
         );
+        if let Some(scope) = &mut self.otel {
+            scope.finish(result);
+        }
     }
 }
 

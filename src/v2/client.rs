@@ -135,6 +135,7 @@ mod global_cluster;
 mod index;
 mod internal;
 mod iterator;
+mod otel;
 mod partition;
 mod rbac;
 mod resource_group;
@@ -258,9 +259,19 @@ impl Interceptor for V2Interceptor {
                 .metadata_mut()
                 .insert("client-request-unixmsec", value);
         }
-        // Only validated lowercase non-zero OTel TraceIDs reach this point. Malformed
-        // caller values are omitted because the server would ignore them as trace IDs.
-        if let Some(request_id) = telemetry::current_client_request_id() {
+        // Consumer-facing OpenTelemetry (`otel` feature): when the current context carries a valid
+        // W3C trace context, inject the matching trace id into `client_request_id` plus the W3C
+        // `traceparent`/`tracestate` headers, so server-side Milvus telemetry joins the same
+        // distributed trace. The span is captured by the enclosing operation scope (`otel` feature)
+        // or inherited from the host application's ambient context. Without a valid context the
+        // request falls through to the caller-supplied `client_request_id`.
+        if let Some(headers) = otel::trace_headers() {
+            for (key, value) in headers {
+                if let Ok(value) = value.parse() {
+                    request.metadata_mut().insert(key, value);
+                }
+            }
+        } else if let Some(request_id) = telemetry::current_client_request_id() {
             if !request_id.is_empty() {
                 if let Ok(value) = request_id.parse() {
                     request.metadata_mut().insert("client_request_id", value);

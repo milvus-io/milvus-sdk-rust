@@ -26,6 +26,8 @@ mod dql;
 mod external;
 mod index;
 mod iterator;
+#[cfg(feature = "otel")]
+mod otel;
 mod partition;
 mod rbac;
 mod resource_group;

@@ -1,0 +1,295 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Consumer-facing OpenTelemetry tracing and metrics (the `otel` feature).
+//!
+//! When the `otel` feature is enabled and the host application has installed a global
+//! [`opentelemetry::global`] tracer/meter provider, every logical client operation (Search, Query,
+//! Insert, Upsert, Delete, RunAnalyzer) is recorded as a client-kind span on the SDK's tracer and
+//! measured by a call counter and a duration histogram on the SDK's meter. The W3C
+//! `traceparent`/`tracestate` are injected into the gRPC metadata of every RPC attempt together
+//! with the matching `client_request_id`, so client spans link up with server-side Milvus
+//! telemetry into one distributed trace.
+//!
+//! No SDK configuration is required: signals flow to whatever global provider the host application
+//! installed, and with no provider registered the OpenTelemetry global API is a no-op so the
+//! recording cost is negligible. With the feature disabled every item in this module is a no-op.
+
+#[cfg(feature = "otel")]
+use std::time::Instant;
+
+/// The SDK's OpenTelemetry instrumentation name (tracer/meter source name).
+#[cfg(feature = "otel")]
+pub(crate) const SDK_NAME: &str = "milvus-sdk-rust";
+
+/// The tag key carrying the RPC system (`grpc`).
+#[cfg(feature = "otel")]
+pub(crate) const RPC_SYSTEM_TAG: &str = "rpc.system";
+
+/// The tag key carrying the logical SDK operation (e.g. `Search`).
+#[cfg(feature = "otel")]
+pub(crate) const OPERATION_TAG: &str = "milvus.operation";
+
+/// The tag key carrying the target collection name, when the operation targets a collection.
+#[cfg(feature = "otel")]
+pub(crate) const COLLECTION_TAG: &str = "db.collection.name";
+
+/// The tag key carrying the outcome of the operation (`ok` or `error`).
+#[cfg(feature = "otel")]
+pub(crate) const STATUS_TAG: &str = "status";
+
+/// The name of the gRPC-call counter instrument.
+#[cfg(feature = "otel")]
+pub(crate) const CALLS_METRIC: &str = "milvus.client.rpc.calls";
+
+/// The name of the gRPC-call duration histogram instrument.
+#[cfg(feature = "otel")]
+pub(crate) const DURATION_METRIC: &str = "milvus.client.rpc.duration";
+
+/// The W3C trace context carried by one client operation, delivered to the gRPC interceptor via a
+/// task-local so every RPC attempt (including retries) injects matching headers.
+#[cfg(feature = "otel")]
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveTrace {
+    trace_id: String,
+    traceparent: String,
+    tracestate: Option<String>,
+}
+
+#[cfg(feature = "otel")]
+impl ActiveTrace {
+    /// The lowercase 32-hex OpenTelemetry TraceID of the operation's span.
+    pub(crate) fn trace_id(&self) -> &str {
+        &self.trace_id
+    }
+
+    /// The W3C `traceparent` header value (`version-traceid-spanid-flags`).
+    pub(crate) fn traceparent(&self) -> &str {
+        &self.traceparent
+    }
+
+    /// The optional W3C `tracestate` header value.
+    pub(crate) fn tracestate(&self) -> Option<&str> {
+        self.tracestate.as_deref()
+    }
+}
+
+#[cfg(feature = "otel")]
+tokio::task_local! {
+    static ACTIVE_TRACE: ActiveTrace;
+}
+
+/// A client-kind OpenTelemetry span covering one logical SDK operation and all of its retried RPCs.
+#[cfg(feature = "otel")]
+pub(crate) struct OperationScope {
+    operation: &'static str,
+    span: opentelemetry::global::BoxedSpan,
+    instruments: Option<Instruments>,
+    started: Instant,
+}
+
+#[cfg(not(feature = "otel"))]
+pub(crate) struct OperationScope;
+
+#[cfg(feature = "otel")]
+struct Instruments {
+    calls: opentelemetry::metrics::Counter<u64>,
+    duration: opentelemetry::metrics::Histogram<f64>,
+}
+
+impl OperationScope {
+    /// Starts a client-kind span for `operation`, parented on the current OpenTelemetry context.
+    ///
+    /// Returns `None` when no global tracer provider is registered, making the caller's
+    /// instrumentation a no-op.
+    #[cfg(feature = "otel")]
+    pub(crate) fn start(operation: &'static str, collection: &str) -> Option<Self> {
+        use opentelemetry::trace::{Span, SpanKind, Tracer};
+        let tracer = opentelemetry::global::tracer(SDK_NAME);
+        let mut span = tracer.build_with_context(
+            tracer.span_builder(operation).with_kind(SpanKind::Client),
+            &opentelemetry::Context::current(),
+        );
+        if !span.span_context().is_valid() {
+            return None;
+        }
+        span.set_attribute(opentelemetry::KeyValue::new(RPC_SYSTEM_TAG, "grpc"));
+        span.set_attribute(opentelemetry::KeyValue::new(OPERATION_TAG, operation));
+        if !collection.is_empty() {
+            span.set_attribute(opentelemetry::KeyValue::new(
+                COLLECTION_TAG,
+                collection.to_owned(),
+            ));
+        }
+        Some(Self {
+            operation,
+            span,
+            instruments: instruments().ok(),
+            started: Instant::now(),
+        })
+    }
+
+    #[cfg(not(feature = "otel"))]
+    pub(crate) fn start(_operation: &'static str, _collection: &str) -> Option<Self> {
+        None
+    }
+
+    /// The W3C trace context of the operation's span.
+    #[cfg(feature = "otel")]
+    pub(crate) fn active_trace(&self) -> ActiveTrace {
+        use opentelemetry::trace::Span;
+        let context = self.span.span_context();
+        let state = context.trace_state().header();
+        ActiveTrace {
+            trace_id: context.trace_id().to_string(),
+            traceparent: w3c_traceparent(context),
+            tracestate: (!state.is_empty()).then_some(state),
+        }
+    }
+
+    /// Runs `future` with the operation's trace context scoped to the current task, so the gRPC
+    /// interceptor injects matching W3C headers on every RPC attempt of the operation.
+    #[cfg(feature = "otel")]
+    pub(crate) async fn wrap<F>(&self, future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        ACTIVE_TRACE.scope(self.active_trace(), future).await
+    }
+
+    #[cfg(not(feature = "otel"))]
+    pub(crate) async fn wrap<F>(&self, future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        future.await
+    }
+
+    /// Ends the span and records the call counter and duration histogram.
+    #[cfg(feature = "otel")]
+    pub(crate) fn finish<T>(&mut self, result: &crate::v2::error::Result<T>) {
+        use opentelemetry::trace::{Span, Status};
+        let (status, message) = match result {
+            Ok(_) => (Status::Ok, "ok".to_owned()),
+            Err(error) => (Status::error(error.to_string()), "error".to_owned()),
+        };
+        self.span
+            .set_attribute(opentelemetry::KeyValue::new(STATUS_TAG, message.clone()));
+        self.span.set_status(status);
+        self.span.end();
+        if let Some(instruments) = &self.instruments {
+            let attributes = [
+                opentelemetry::KeyValue::new(OPERATION_TAG, self.operation),
+                opentelemetry::KeyValue::new(STATUS_TAG, message),
+            ];
+            instruments.calls.add(1, &attributes);
+            instruments
+                .duration
+                .record(self.started.elapsed().as_secs_f64(), &attributes);
+        }
+    }
+
+    #[cfg(not(feature = "otel"))]
+    pub(crate) fn finish<T>(&mut self, _result: &crate::v2::error::Result<T>) {}
+}
+
+/// Returns the W3C trace headers to inject into gRPC metadata, when a valid trace context is
+/// available. The enclosing client operation's span takes precedence; otherwise the host
+/// application's ambient OpenTelemetry context is used.
+#[cfg(feature = "otel")]
+pub(crate) fn trace_headers() -> Option<Vec<(&'static str, String)>> {
+    match ACTIVE_TRACE.try_with(Clone::clone) {
+        Ok(trace) => {
+            let mut headers = vec![
+                ("client_request_id", trace.trace_id().to_owned()),
+                ("traceparent", trace.traceparent().to_owned()),
+            ];
+            if let Some(state) = trace.tracestate() {
+                headers.push(("tracestate", state.to_owned()));
+            }
+            Some(headers)
+        }
+        Err(_) => {
+            use opentelemetry::trace::TraceContextExt;
+            let context = opentelemetry::Context::current();
+            let span_context = context.span().span_context().clone();
+            if !span_context.is_valid() {
+                return None;
+            }
+            let mut headers = vec![
+                ("client_request_id", span_context.trace_id().to_string()),
+                ("traceparent", w3c_traceparent(&span_context)),
+            ];
+            let state = span_context.trace_state().header();
+            if !state.is_empty() {
+                headers.push(("tracestate", state));
+            }
+            Some(headers)
+        }
+    }
+}
+
+#[cfg(not(feature = "otel"))]
+pub(crate) fn trace_headers() -> Option<Vec<(&'static str, String)>> {
+    None
+}
+
+#[cfg(feature = "otel")]
+fn instruments() -> std::result::Result<Instruments, ()> {
+    let meter = opentelemetry::global::meter(SDK_NAME);
+    let calls = meter.u64_counter(CALLS_METRIC).build();
+    let duration = meter.f64_histogram(DURATION_METRIC).build();
+    Ok(Instruments { calls, duration })
+}
+
+/// Formats a W3C `traceparent` header value for a span context (`version-traceid-spanid-flags`).
+#[cfg(feature = "otel")]
+fn w3c_traceparent(context: &opentelemetry::trace::SpanContext) -> String {
+    let flags = if context.is_sampled() { "01" } else { "00" };
+    format!("00-{}-{}-{}", context.trace_id(), context.span_id(), flags)
+}
+
+#[cfg(all(test, feature = "otel"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w3c_traceparent_formats_version_traceid_spanid_flags() {
+        use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+
+        let context = SpanContext::new(
+            TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+            SpanId::from_hex("00f067aa0ba902b7").unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        );
+        assert_eq!(
+            w3c_traceparent(&context),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        );
+        assert_eq!(
+            context.trace_id().to_string(),
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+    }
+
+    #[test]
+    fn trace_headers_are_absent_without_a_trace_context() {
+        // No active operation scope and no provider-registered ambient context: no headers.
+        assert!(trace_headers().is_none());
+    }
+}

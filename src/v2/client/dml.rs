@@ -53,8 +53,8 @@ impl ClientV2 {
             return Ok(response::dml::DmlResponse::empty());
         }
         let collection_name = request.collection_name.clone();
-        let telemetry = self.telemetry.begin_operation("Insert", &collection_name);
-        let result = async {
+        let mut telemetry = self.telemetry.begin_operation("Insert", &collection_name);
+        let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             for attempt in 0..2 {
                 let resolved = self
@@ -103,8 +103,8 @@ impl ClientV2 {
                 return response::dml::DmlResponse::from_proto(response);
             }
             unreachable!("insert schema-mismatch retry loop always returns")
-        }
-        .await;
+        };
+        let result = telemetry.run(operation).await;
         telemetry.finish(&result);
         result
     }
@@ -123,8 +123,8 @@ impl ClientV2 {
             return Ok(response::dml::DmlResponse::empty());
         }
         let collection_name = request.insert.collection_name.clone();
-        let telemetry = self.telemetry.begin_operation("Upsert", &collection_name);
-        let result = async {
+        let mut telemetry = self.telemetry.begin_operation("Upsert", &collection_name);
+        let operation = async {
             let partial_update = request.is_partial_update();
             let field_ops = request.field_ops;
             let request = request.insert;
@@ -196,8 +196,8 @@ impl ClientV2 {
                 return response::dml::DmlResponse::from_proto(response);
             }
             unreachable!("upsert schema-mismatch retry loop always returns")
-        }
-        .await;
+        };
+        let result = telemetry.run(operation).await;
         telemetry.finish(&result);
         result
     }
@@ -225,8 +225,8 @@ impl ClientV2 {
         request: request::dml::DeleteRequest,
     ) -> Result<response::dml::DeleteResponse> {
         let collection_name = request.collection_name.clone();
-        let telemetry = self.telemetry.begin_operation("Delete", &collection_name);
-        let result = async {
+        let mut telemetry = self.telemetry.begin_operation("Delete", &collection_name);
+        let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             let description = self
                 .get_collection_description(&database, &collection_name)
@@ -264,8 +264,8 @@ impl ClientV2 {
             status_to_result(&response.status)?;
             self.update_dml_timestamp(&database, &canonical_collection_name, response.timestamp);
             response::dml::DmlResponse::from_proto(response)
-        }
-        .await;
+        };
+        let result = telemetry.run(operation).await;
         telemetry.finish(&result);
         result
     }

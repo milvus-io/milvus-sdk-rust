@@ -31,6 +31,7 @@ rustdoc-args = ["-A", "rustdoc::bare-urls"]
 
 [features]
 tracing = ["dep:tracing"]
+otel = ["dep:opentelemetry"]
 
 [lib]
 name = "milvus"
@@ -67,6 +68,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1.0"
 tokio-util = "0.7"
 tracing = { version = "0.1", optional = true }
+# Consumer-facing OpenTelemetry tracing/metrics (`otel` feature). MSRV 1.75 is compatible with
+# this crate's 1.86; the global API is a no-op until the host application installs a provider.
+opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace", "metrics"] }
 uuid = { version = "1.11", features = ["v4"] }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
@@ -80,6 +84,8 @@ protoc-bin-vendored = "=3.2.0"
 hex = "0.4"
 rand = "0.8.5"
 tokio-stream = { version = "0.1", features = ["net"] }
+# In-memory exporters used by the `otel`-gated integration tests (`--features otel`).
+opentelemetry_sdk = { version = "0.33", features = ["testing", "trace", "metrics", "experimental_metrics_custom_reader"] }
 
 [[test]]
 name = "v1_st"
@@ -296,3 +302,8 @@ path = "examples/v2/vector_int8.rs"
 [[example]]
 name = "v2_vector_sparse"
 path = "examples/v2/vector_sparse.rs"
+
+[[example]]
+name = "v2_otel"
+path = "examples/v2/otel.rs"
+required-features = ["otel"]
