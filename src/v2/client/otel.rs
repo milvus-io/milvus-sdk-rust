@@ -273,6 +273,13 @@ pub(crate) fn in_operation_scope() -> bool {
 /// call counter, and duration histogram for RPCs that are not already covered by a logical
 /// operation scope. RPCs made inside a logical operation (Search, Query, Insert, ...) are left to
 /// the operation's span so each logical call is recorded exactly once.
+///
+/// When the host application has no ambient span current, each bare RPC span is a root span and
+/// starts a new trace, so polling/iterator loops (e.g. `wait_for_collection_loading`, iterator page
+/// requests) emit one short trace per RPC. Installing an ambient span around the workload (the
+/// standard OpenTelemetry setup) parents all these RPC spans into that single trace; to group a
+/// loop into one trace without a host span, wrap the loop in a span of your own or batch the calls
+/// under [`with_client_request_id`](crate::v2::with_client_request_id) scopes.
 #[cfg(feature = "otel")]
 pub(crate) async fn with_rpc_span<T, F>(operation: &'static str, future: F) -> F::Output
 where

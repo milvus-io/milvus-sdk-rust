@@ -273,3 +273,127 @@ async fn metrics_flow_without_a_tracer_provider() {
         opentelemetry::metrics::noop::NoopMeterProvider::new(),
     );
 }
+
+#[tokio::test]
+async fn server_error_marks_span_and_metric_labels_as_error() {
+    let _lock = OTEL_PROVIDER_LOCK.lock().await;
+
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(tracer_provider);
+
+    let metric_exporter = InMemoryMetricExporter::default();
+    let metric_reader = PeriodicReader::builder(metric_exporter.clone()).build();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_reader(metric_reader.clone())
+        .build();
+    opentelemetry::global::set_meter_provider(meter_provider);
+
+    let server = MockServer::start_with_telemetry(TelemetryConfig::new().enabled(false)).await;
+    // A non-retryable transport failure surfaces as a failed query, exercising the error path of
+    // the operation span/metrics.
+    server
+        .service
+        .fail_next_transport("query", tonic::Code::InvalidArgument);
+    let result = server.client.query(query_request()).await;
+    assert!(
+        result.is_err(),
+        "injected transport failure must fail the query"
+    );
+
+    // The emitted span is an error span with the bounded status=error attribute.
+    let spans = span_exporter.get_finished_spans().unwrap();
+    let error_span = spans
+        .iter()
+        .find(|span| span.name.as_ref() == "Query")
+        .expect("a Query span was emitted for the failed query");
+    assert!(
+        matches!(error_span.status, Status::Error { .. }),
+        "failed query must produce an error span"
+    );
+    assert!(
+        error_span
+            .attributes
+            .iter()
+            .any(|kv| { kv.key.as_str() == "status" && kv.value.to_string() == "error" }),
+        "span must carry the bounded status=error attribute"
+    );
+
+    // The call counter carries the bounded status=error label, not the error message.
+    metric_reader.force_flush().unwrap();
+    let metrics = metric_exporter.get_finished_metrics().unwrap();
+    let calls = metrics
+        .iter()
+        .flat_map(|resource| resource.scope_metrics())
+        .flat_map(|scope| scope.metrics())
+        .find(|metric| metric.name() == "milvus.client.rpc.calls")
+        .expect("call counter recorded");
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    let labels: Vec<(String, String)> = match calls.data() {
+        AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
+            .data_points()
+            .flat_map(|point| {
+                point
+                    .attributes()
+                    .map(|kv| (kv.key.as_str().to_owned(), kv.value.to_string()))
+            })
+            .collect(),
+        _ => vec![],
+    };
+    assert!(
+        labels.contains(&("status".to_owned(), "error".to_owned())),
+        "call counter must carry the bounded status=error label (labels: {labels:?})"
+    );
+
+    server.shutdown().await;
+    opentelemetry::global::set_tracer_provider(
+        opentelemetry::trace::noop::NoopTracerProvider::new(),
+    );
+    opentelemetry::global::set_meter_provider(
+        opentelemetry::metrics::noop::NoopMeterProvider::new(),
+    );
+}
+
+#[tokio::test]
+async fn cancelled_operation_closes_the_span() {
+    let _lock = OTEL_PROVIDER_LOCK.lock().await;
+
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(tracer_provider);
+    opentelemetry::global::set_meter_provider(
+        opentelemetry::metrics::noop::NoopMeterProvider::new(),
+    );
+
+    let server = MockServer::start_with_telemetry(TelemetryConfig::new().enabled(false)).await;
+    // A zero timeout drops the client future mid-operation; the span must be closed by the scope's
+    // Drop impl rather than retained open until shutdown.
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::ZERO,
+        server.client.query(query_request()),
+    )
+    .await;
+    assert!(cancelled.is_err(), "zero timeout must cancel the query");
+
+    let spans = span_exporter.get_finished_spans().unwrap();
+    let cancelled_span = spans
+        .iter()
+        .find(|span| span.name.as_ref() == "Query")
+        .expect("the cancelled operation's span must be closed (exported) by the Drop impl");
+    assert!(
+        matches!(cancelled_span.status, Status::Error { .. }),
+        "a cancelled operation must close its span as an error"
+    );
+
+    server.shutdown().await;
+    opentelemetry::global::set_tracer_provider(
+        opentelemetry::trace::noop::NoopTracerProvider::new(),
+    );
+    opentelemetry::global::set_meter_provider(
+        opentelemetry::metrics::noop::NoopMeterProvider::new(),
+    );
+}

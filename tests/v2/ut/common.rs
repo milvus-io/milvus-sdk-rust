@@ -14,6 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Shared mock server helper used by multiple test binaries (`v2_ut`, `v2_ut_otel`); each binary
+// exercises only part of the surface, so unused helpers here are expected.
+#![allow(dead_code)]
+
 use milvus::proto::{common, milvus as pb, schema};
 use milvus::v2::{ClientV2, ConnectConfig, TelemetryConfig};
 use pb::milvus_service_server::{MilvusService, MilvusServiceServer};
