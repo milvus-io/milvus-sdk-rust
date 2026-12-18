@@ -594,7 +594,8 @@ impl ClientTelemetry {
         #[cfg(feature = "otel")]
         let request_id = scope
             .as_ref()
-            .map(|scope| scope.active_trace().trace_id().to_owned())
+            .and_then(|scope| scope.active_trace())
+            .map(|trace| trace.trace_id().to_owned())
             .unwrap_or_else(current_telemetry_trace_id);
         #[cfg(not(feature = "otel"))]
         let request_id = current_telemetry_trace_id();

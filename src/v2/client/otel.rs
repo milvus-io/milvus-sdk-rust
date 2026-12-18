@@ -97,6 +97,7 @@ tokio::task_local! {
 pub(crate) struct OperationScope {
     operation: &'static str,
     span: opentelemetry::global::BoxedSpan,
+    span_valid: bool,
     instruments: Option<Instruments>,
     started: Instant,
 }
@@ -111,10 +112,12 @@ struct Instruments {
 }
 
 impl OperationScope {
-    /// Starts a client-kind span for `operation`, parented on the current OpenTelemetry context.
+    /// Creates an operation scope, parented on the current OpenTelemetry context.
     ///
-    /// Returns `None` when no global tracer provider is registered, making the caller's
-    /// instrumentation a no-op.
+    /// The scope is created whenever the `otel` feature is enabled so the call counter and duration
+    /// histogram flow to whichever global meter provider the host application installed,
+    /// independently of whether a tracer provider (and therefore a recorded span) is present. With
+    /// no provider registered every operation is a cheap no-op.
     #[cfg(feature = "otel")]
     pub(crate) fn start(operation: &'static str, collection: &str) -> Option<Self> {
         use opentelemetry::trace::{Span, SpanKind, Tracer};
@@ -123,20 +126,21 @@ impl OperationScope {
             tracer.span_builder(operation).with_kind(SpanKind::Client),
             &opentelemetry::Context::current(),
         );
-        if !span.span_context().is_valid() {
-            return None;
-        }
-        span.set_attribute(opentelemetry::KeyValue::new(RPC_SYSTEM_TAG, "grpc"));
-        span.set_attribute(opentelemetry::KeyValue::new(OPERATION_TAG, operation));
-        if !collection.is_empty() {
-            span.set_attribute(opentelemetry::KeyValue::new(
-                COLLECTION_TAG,
-                collection.to_owned(),
-            ));
+        let span_valid = span.span_context().is_valid();
+        if span_valid {
+            span.set_attribute(opentelemetry::KeyValue::new(RPC_SYSTEM_TAG, "grpc"));
+            span.set_attribute(opentelemetry::KeyValue::new(OPERATION_TAG, operation));
+            if !collection.is_empty() {
+                span.set_attribute(opentelemetry::KeyValue::new(
+                    COLLECTION_TAG,
+                    collection.to_owned(),
+                ));
+            }
         }
         Some(Self {
             operation,
             span,
+            span_valid,
             instruments: instruments().ok(),
             started: Instant::now(),
         })
@@ -147,17 +151,20 @@ impl OperationScope {
         None
     }
 
-    /// The W3C trace context of the operation's span.
+    /// The W3C trace context of the operation's span, when the span was recorded.
     #[cfg(feature = "otel")]
-    pub(crate) fn active_trace(&self) -> ActiveTrace {
+    pub(crate) fn active_trace(&self) -> Option<ActiveTrace> {
         use opentelemetry::trace::Span;
+        if !self.span_valid {
+            return None;
+        }
         let context = self.span.span_context();
         let state = context.trace_state().header();
-        ActiveTrace {
+        Some(ActiveTrace {
             trace_id: context.trace_id().to_string(),
             traceparent: w3c_traceparent(context),
             tracestate: (!state.is_empty()).then_some(state),
-        }
+        })
     }
 
     /// Runs `future` with the operation's trace context scoped to the current task, so the gRPC
@@ -167,7 +174,10 @@ impl OperationScope {
     where
         F: std::future::Future,
     {
-        ACTIVE_TRACE.scope(self.active_trace(), future).await
+        match self.active_trace() {
+            Some(trace) => ACTIVE_TRACE.scope(trace, future).await,
+            None => future.await,
+        }
     }
 
     #[cfg(not(feature = "otel"))]
@@ -178,18 +188,24 @@ impl OperationScope {
         future.await
     }
 
-    /// Ends the span and records the call counter and duration histogram.
+    /// Ends the span (when recorded) and records the call counter and duration histogram.
     #[cfg(feature = "otel")]
     pub(crate) fn finish<T>(&mut self, result: &crate::v2::error::Result<T>) {
         use opentelemetry::trace::{Span, Status};
-        let (status, message) = match result {
-            Ok(_) => (Status::Ok, "ok".to_owned()),
-            Err(error) => (Status::error(error.to_string()), "error".to_owned()),
+        let message = match result {
+            Ok(_) => "ok".to_owned(),
+            Err(error) => error.to_string(),
         };
-        self.span
-            .set_attribute(opentelemetry::KeyValue::new(STATUS_TAG, message.clone()));
-        self.span.set_status(status);
-        self.span.end();
+        if self.span_valid {
+            let status = match result {
+                Ok(_) => Status::Ok,
+                Err(error) => Status::error(error.to_string()),
+            };
+            self.span
+                .set_attribute(opentelemetry::KeyValue::new(STATUS_TAG, message.clone()));
+            self.span.set_status(status);
+            self.span.end();
+        }
         if let Some(instruments) = &self.instruments {
             let attributes = [
                 opentelemetry::KeyValue::new(OPERATION_TAG, self.operation),
@@ -209,6 +225,14 @@ impl OperationScope {
 /// Returns the W3C trace headers to inject into gRPC metadata, when a valid trace context is
 /// available. The enclosing client operation's span takes precedence; otherwise the host
 /// application's ambient OpenTelemetry context is used.
+///
+/// The ambient fallback reads the thread-local `opentelemetry::Context::current()`. On a
+/// multi-threaded runtime the span attached on the calling task may not be visible to the gRPC
+/// interceptor when it runs on another worker thread. RPCs made inside a client operation (Search,
+/// Query, Insert, ...) are unaffected because the operation's trace context is carried by a
+/// task-local over the whole operation future; to propagate an ambient context to other RPCs, the
+/// host application should install a runtime context propagator (e.g. the opentelemetry tokio
+/// `Context`/`FutureExt` integration).
 #[cfg(feature = "otel")]
 pub(crate) fn trace_headers() -> Option<Vec<(&'static str, String)>> {
     match ACTIVE_TRACE.try_with(Clone::clone) {
