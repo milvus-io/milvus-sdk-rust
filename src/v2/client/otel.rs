@@ -210,9 +210,12 @@ impl OperationScope {
     #[cfg(feature = "otel")]
     pub(crate) fn finish<T>(&mut self, result: &crate::v2::error::Result<T>) {
         use opentelemetry::trace::{Span, Status};
-        let message = match result {
-            Ok(_) => "ok".to_owned(),
-            Err(error) => error.to_string(),
+        // The `status` tag is bounded (`ok`/`error`) on the span attribute and on the metric labels
+        // so each distinct error message does not become a new series on metric backends; the full
+        // error detail is carried by the span's status description only.
+        let outcome = match result {
+            Ok(_) => "ok",
+            Err(_) => "error",
         };
         if self.span_valid {
             let status = match result {
@@ -220,14 +223,14 @@ impl OperationScope {
                 Err(error) => Status::error(error.to_string()),
             };
             self.span
-                .set_attribute(opentelemetry::KeyValue::new(STATUS_TAG, message.clone()));
+                .set_attribute(opentelemetry::KeyValue::new(STATUS_TAG, outcome.to_owned()));
             self.span.set_status(status);
             self.span.end();
         }
         if let Some(instruments) = &self.instruments {
             let attributes = [
                 opentelemetry::KeyValue::new(OPERATION_TAG, self.operation),
-                opentelemetry::KeyValue::new(STATUS_TAG, message),
+                opentelemetry::KeyValue::new(STATUS_TAG, outcome.to_owned()),
             ];
             instruments.calls.add(1, &attributes);
             instruments
@@ -238,6 +241,21 @@ impl OperationScope {
 
     #[cfg(not(feature = "otel"))]
     pub(crate) fn finish<T>(&mut self, _result: &crate::v2::error::Result<T>) {}
+}
+
+/// Closes the span when the operation future is cancelled or dropped before [`OperationScope::finish`]
+/// ran, so batch exporters do not retain an open span until shutdown.
+#[cfg(feature = "otel")]
+impl Drop for OperationScope {
+    fn drop(&mut self) {
+        use opentelemetry::trace::Span;
+        if self.span_valid && self.span.is_recording() {
+            self.span.set_status(opentelemetry::trace::Status::error(
+                "operation cancelled before completion",
+            ));
+            self.span.end();
+        }
+    }
 }
 
 /// Whether the current task runs inside a logical operation scope.

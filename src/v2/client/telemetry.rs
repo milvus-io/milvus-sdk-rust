@@ -620,8 +620,11 @@ pub(super) struct TelemetryOperationGuard {
 }
 
 impl TelemetryOperationGuard {
-    /// Runs the operation body with the OpenTelemetry span's context current, so the gRPC
-    /// interceptor injects matching W3C trace headers on every RPC attempt.
+    /// Runs the operation body with the operation's W3C trace context scoped to the current task
+    /// via a task-local, so the gRPC interceptor injects matching `client_request_id`/
+    /// `traceparent` headers on every RPC attempt. This does not change the ambient
+    /// `opentelemetry::Context::current()`; the operation span is parented to whatever context was
+    /// current when [`ClientTelemetry::begin_operation`] started it.
     pub(super) async fn run<F>(&self, future: F) -> F::Output
     where
         F: std::future::Future,
