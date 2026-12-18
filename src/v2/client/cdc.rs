@@ -53,6 +53,7 @@ impl ClientV2 {
     ) -> Result<response::cdc::GetReplicateInfoResponse> {
         let response = self
             .retry_transport(
+                "get_replicate_info",
                 request.into_proto(),
                 true,
                 |mut service, request| async move { service.get_replicate_info(request).await },

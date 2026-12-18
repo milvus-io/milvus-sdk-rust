@@ -14,6 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Shared mock server helper used by multiple test binaries (`v2_ut`, `v2_ut_otel`); each binary
+// exercises only part of the surface, so unused helpers here are expected.
+#![allow(dead_code)]
+
 use milvus::proto::{common, milvus as pb, schema};
 use milvus::v2::{ClientV2, ConnectConfig, TelemetryConfig};
 use pb::milvus_service_server::{MilvusService, MilvusServiceServer};
@@ -93,6 +97,7 @@ struct MockState {
     calls: HashMap<&'static str, usize>,
     requests: HashMap<&'static str, Vec<String>>,
     client_request_ids: HashMap<&'static str, Vec<Option<String>>>,
+    traceparents: HashMap<&'static str, Vec<Option<String>>>,
     authorization_headers: HashMap<&'static str, Vec<Option<String>>>,
     transport_failures: HashMap<&'static str, Vec<tonic::Code>>,
     alter_collection_schema_unimplemented: bool,
@@ -127,6 +132,7 @@ impl Default for MockState {
             calls: HashMap::new(),
             requests: HashMap::new(),
             client_request_ids: HashMap::new(),
+            traceparents: HashMap::new(),
             authorization_headers: HashMap::new(),
             transport_failures: HashMap::new(),
             alter_collection_schema_unimplemented: false,
@@ -183,6 +189,11 @@ impl MockMilvus {
             .get("client_request_id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let traceparent = request
+            .metadata()
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let authorization = request
             .metadata()
             .get("authorization")
@@ -194,6 +205,11 @@ impl MockMilvus {
             .entry(method)
             .or_default()
             .push(request_id);
+        state
+            .traceparents
+            .entry(method)
+            .or_default()
+            .push(traceparent);
         state
             .authorization_headers
             .entry(method)
@@ -247,6 +263,16 @@ impl MockMilvus {
             .lock()
             .unwrap()
             .client_request_ids
+            .get(method)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn traceparents(&self, method: &'static str) -> Vec<Option<String>> {
+        self.state
+            .lock()
+            .unwrap()
+            .traceparents
             .get(method)
             .cloned()
             .unwrap_or_default()
