@@ -128,6 +128,48 @@ async fn otel_span_trace_headers_and_metrics_are_emitted_and_correlated() {
         "client_request_id and traceparent must share the same trace id"
     );
 
+    // A non-operation RPC (describe_collection is not wrapped by begin_operation) is also traced
+    // and propagated through the per-RPC instrumentation, so every interface is covered.
+    server
+        .client
+        .describe_collection(
+            milvus::v2::request::collection::DescribeCollectionRequest::builder()
+                .collection_name("books")
+                .build()
+                .unwrap(),
+        )
+        .await
+        .expect("mock describe succeeds");
+    let dc_trace_id = server
+        .service
+        .client_request_ids("describe_collection")
+        .last()
+        .and_then(Clone::clone)
+        .expect("describe_collection carried a client_request_id");
+    assert_eq!(
+        dc_trace_id.len(),
+        32,
+        "describe_collection client_request_id must be a 32-hex TraceID"
+    );
+    let dc_traceparent = server
+        .service
+        .traceparents("describe_collection")
+        .last()
+        .and_then(Clone::clone)
+        .expect("describe_collection carried a traceparent");
+    let dc_parts: Vec<&str> = dc_traceparent.split('-').collect();
+    assert_eq!(dc_parts.len(), 4);
+    assert_eq!(
+        dc_parts[1], dc_trace_id,
+        "describe_collection client_request_id and traceparent must share the same trace id"
+    );
+    let spans = span_exporter.get_finished_spans().unwrap();
+    let dc_span = spans
+        .iter()
+        .find(|span| span.span_context.trace_id().to_string() == dc_trace_id)
+        .expect("a describe_collection span matching the wire trace id was emitted");
+    assert_eq!(dc_span.name.as_ref(), "describe_collection");
+
     // The emitted span matches the wire trace id and carries the expected attributes.
     let spans = span_exporter.get_finished_spans().unwrap();
     let span = spans

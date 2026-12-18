@@ -87,9 +87,22 @@ impl ActiveTrace {
     }
 }
 
+/// Context carried by an active operation scope: the W3C trace headers to inject (when the
+/// operation's span was recorded) and the marker that the current task is inside an operation, so
+/// the per-RPC instrumentation in `with_rpc_span` leaves those RPCs to the operation's span.
+///
+/// Stored in a single task-local so wrapping an operation embeds its future only once (nesting
+/// multiple `tokio::task_local` scopes would embed the often-large operation future once per scope
+/// and can overflow the test/application stack).
+#[cfg(feature = "otel")]
+#[derive(Clone)]
+pub(crate) struct OperationContext {
+    active_trace: Option<ActiveTrace>,
+}
+
 #[cfg(feature = "otel")]
 tokio::task_local! {
-    static ACTIVE_TRACE: ActiveTrace;
+    static OPERATION_CONTEXT: OperationContext;
 }
 
 /// A client-kind OpenTelemetry span covering one logical SDK operation and all of its retried RPCs.
@@ -167,17 +180,22 @@ impl OperationScope {
         })
     }
 
-    /// Runs `future` with the operation's trace context scoped to the current task, so the gRPC
-    /// interceptor injects matching W3C headers on every RPC attempt of the operation.
+    /// Runs `future` with the operation's trace context and in-operation marker scoped to the
+    /// current task, so the gRPC interceptor injects matching W3C headers on every RPC attempt of
+    /// the operation and nested RPC instrumentation is skipped.
     #[cfg(feature = "otel")]
     pub(crate) async fn wrap<F>(&self, future: F) -> F::Output
     where
         F: std::future::Future,
     {
-        match self.active_trace() {
-            Some(trace) => ACTIVE_TRACE.scope(trace, future).await,
-            None => future.await,
-        }
+        OPERATION_CONTEXT
+            .scope(
+                OperationContext {
+                    active_trace: self.active_trace(),
+                },
+                future,
+            )
+            .await
     }
 
     #[cfg(not(feature = "otel"))]
@@ -222,6 +240,48 @@ impl OperationScope {
     pub(crate) fn finish<T>(&mut self, _result: &crate::v2::error::Result<T>) {}
 }
 
+/// Whether the current task runs inside a logical operation scope.
+#[cfg(feature = "otel")]
+pub(crate) fn in_operation_scope() -> bool {
+    OPERATION_CONTEXT.try_with(|_| ()).is_ok()
+}
+
+#[cfg(not(feature = "otel"))]
+pub(crate) fn in_operation_scope() -> bool {
+    false
+}
+
+/// Runs one retried gRPC call (`future`) inside an operation scope, recording a client-kind span,
+/// call counter, and duration histogram for RPCs that are not already covered by a logical
+/// operation scope. RPCs made inside a logical operation (Search, Query, Insert, ...) are left to
+/// the operation's span so each logical call is recorded exactly once.
+#[cfg(feature = "otel")]
+pub(crate) async fn with_rpc_span<T, F>(operation: &'static str, future: F) -> F::Output
+where
+    F: std::future::Future<Output = crate::v2::error::Result<T>>,
+{
+    if in_operation_scope() {
+        return future.await;
+    }
+    match OperationScope::start(operation, "") {
+        Some(scope) => {
+            let mut scope = scope;
+            let result = scope.wrap(future).await;
+            scope.finish(&result);
+            result
+        }
+        None => future.await,
+    }
+}
+
+#[cfg(not(feature = "otel"))]
+pub(crate) async fn with_rpc_span<T, F>(_operation: &'static str, future: F) -> F::Output
+where
+    F: std::future::Future<Output = crate::v2::error::Result<T>>,
+{
+    future.await
+}
+
 /// Returns the W3C trace headers to inject into gRPC metadata, when a valid trace context is
 /// available. The enclosing client operation's span takes precedence; otherwise the host
 /// application's ambient OpenTelemetry context is used.
@@ -235,8 +295,8 @@ impl OperationScope {
 /// `Context`/`FutureExt` integration).
 #[cfg(feature = "otel")]
 pub(crate) fn trace_headers() -> Option<Vec<(&'static str, String)>> {
-    match ACTIVE_TRACE.try_with(Clone::clone) {
-        Ok(trace) => {
+    if let Ok(context) = OPERATION_CONTEXT.try_with(Clone::clone) {
+        if let Some(trace) = context.active_trace {
             let mut headers = vec![
                 ("client_request_id", trace.trace_id().to_owned()),
                 ("traceparent", trace.traceparent().to_owned()),
@@ -244,26 +304,24 @@ pub(crate) fn trace_headers() -> Option<Vec<(&'static str, String)>> {
             if let Some(state) = trace.tracestate() {
                 headers.push(("tracestate", state.to_owned()));
             }
-            Some(headers)
-        }
-        Err(_) => {
-            use opentelemetry::trace::TraceContextExt;
-            let context = opentelemetry::Context::current();
-            let span_context = context.span().span_context().clone();
-            if !span_context.is_valid() {
-                return None;
-            }
-            let mut headers = vec![
-                ("client_request_id", span_context.trace_id().to_string()),
-                ("traceparent", w3c_traceparent(&span_context)),
-            ];
-            let state = span_context.trace_state().header();
-            if !state.is_empty() {
-                headers.push(("tracestate", state));
-            }
-            Some(headers)
+            return Some(headers);
         }
     }
+    use opentelemetry::trace::TraceContextExt;
+    let context = opentelemetry::Context::current();
+    let span_context = context.span().span_context().clone();
+    if !span_context.is_valid() {
+        return None;
+    }
+    let mut headers = vec![
+        ("client_request_id", span_context.trace_id().to_string()),
+        ("traceparent", w3c_traceparent(&span_context)),
+    ];
+    let state = span_context.trace_state().header();
+    if !state.is_empty() {
+        headers.push(("tracestate", state));
+    }
+    Some(headers)
 }
 
 #[cfg(not(feature = "otel"))]

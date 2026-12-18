@@ -87,6 +87,7 @@ macro_rules! rpc_with_retry {
         let request = $request;
         $client
             .retry_rpc(
+                stringify!($method),
                 || Ok(request.clone()),
                 $crate::v2::client::RetrySemantics::$semantics,
                 |mut service, request| async move { service.$method(request).await },
@@ -104,6 +105,7 @@ macro_rules! status_rpc_with_retry {
         let request = $request;
         $client
             .retry_rpc(
+                stringify!($method),
                 || Ok(request.clone()),
                 $crate::v2::client::RetrySemantics::Idempotent,
                 |mut service, request| async move { service.$method(request).await },
@@ -115,6 +117,7 @@ macro_rules! status_rpc_with_retry {
         let request = $request;
         $client
             .retry_rpc(
+                stringify!($method),
                 || Ok(request.clone()),
                 $crate::v2::client::RetrySemantics::NonIdempotent,
                 |mut service, request| async move { service.$method(request).await },
@@ -528,6 +531,7 @@ impl ClientV2 {
 
     async fn retry_rpc<Req, Resp, MakeRequest, Call, CallFuture, GetStatus>(
         &self,
+        operation: &'static str,
         mut make_request: MakeRequest,
         semantics: RetrySemantics,
         mut call: Call,
@@ -539,20 +543,24 @@ impl ClientV2 {
         CallFuture: Future<Output = std::result::Result<Response<Resp>, Status>>,
         GetStatus: Fn(&Resp) -> Option<crate::proto::common::Status>,
     {
-        self.retry_call(
-            || {
-                let service = self.service.read().milvus.clone();
-                let request = self.rpc_request(make_request()?);
-                Ok(call(service, request))
-            },
-            Some(get_status),
-            semantics,
+        otel::with_rpc_span(
+            operation,
+            self.retry_call(
+                || {
+                    let service = self.service.read().milvus.clone();
+                    let request = self.rpc_request(make_request()?);
+                    Ok(call(service, request))
+                },
+                Some(get_status),
+                semantics,
+            ),
         )
         .await
     }
 
     async fn retry_transport<Req, Resp, Call, CallFuture>(
         &self,
+        operation: &'static str,
         request: Req,
         apply_rpc_timeout: bool,
         mut call: Call,
@@ -562,18 +570,21 @@ impl ClientV2 {
         Call: FnMut(Service, Request<Req>) -> CallFuture,
         CallFuture: Future<Output = std::result::Result<Response<Resp>, Status>>,
     {
-        self.retry_call(
-            || {
-                let service = self.service.read().milvus.clone();
-                let request = if apply_rpc_timeout {
-                    self.rpc_request(request.clone())
-                } else {
-                    Request::new(request.clone())
-                };
-                Ok(call(service, request))
-            },
-            None::<fn(&Resp) -> Option<crate::proto::common::Status>>,
-            RetrySemantics::Idempotent,
+        otel::with_rpc_span(
+            operation,
+            self.retry_call(
+                || {
+                    let service = self.service.read().milvus.clone();
+                    let request = if apply_rpc_timeout {
+                        self.rpc_request(request.clone())
+                    } else {
+                        Request::new(request.clone())
+                    };
+                    Ok(call(service, request))
+                },
+                None::<fn(&Resp) -> Option<crate::proto::common::Status>>,
+                RetrySemantics::Idempotent,
+            ),
         )
         .await
     }
@@ -1432,6 +1443,7 @@ mod retry_tests {
 
         let result = client
             .retry_rpc(
+                "test_rpc",
                 move || Ok(observed_builds.fetch_add(1, Ordering::SeqCst) + 1),
                 RetrySemantics::NonIdempotent,
                 move |_service, request| {

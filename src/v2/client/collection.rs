@@ -609,6 +609,7 @@ impl ClientV2 {
         let alter = request.clone().into_alter_schema_proto()?;
         let response = self
             .retry_rpc(
+                "alter_collection_schema",
                 || Ok(alter.clone()),
                 super::RetrySemantics::Idempotent,
                 |mut service, request| async move { service.alter_collection_schema(request).await },
@@ -740,6 +741,7 @@ impl ClientV2 {
         let proto = request.into_proto()?;
         let response = self
             .retry_rpc(
+                "alter_collection_schema",
                 || Ok(proto.clone()),
                 super::RetrySemantics::Idempotent,
                 |mut service, request| async move { service.alter_collection_schema(request).await },
@@ -761,6 +763,7 @@ impl ClientV2 {
         let proto = request.into_proto()?;
         let response = self
             .retry_rpc(
+                "alter_collection_schema",
                 || Ok(proto.clone()),
                 super::RetrySemantics::Idempotent,
                 |mut service, request| async move { service.alter_collection_schema(request).await },
@@ -782,6 +785,7 @@ impl ClientV2 {
         let proto = request.into_proto()?;
         let response = self
             .retry_rpc(
+                "alter_collection_schema",
                 || Ok(proto.clone()),
                 super::RetrySemantics::Idempotent,
                 |mut service, request| async move { service.alter_collection_schema(request).await },

@@ -70,6 +70,7 @@ impl ClientV2 {
                     .await?;
                 let response = self
                     .retry_rpc(
+                        "insert",
                         || {
                             let fields = resolved.to_proto_fields(
                                 &request.columns,
@@ -143,6 +144,7 @@ impl ClientV2 {
                     .await?;
                 let response = self
                     .retry_rpc(
+                        "upsert",
                         || {
                             let fields = resolved.to_proto_fields(
                                 &request.columns,
@@ -255,6 +257,7 @@ impl ClientV2 {
             let raw = request.into_proto(&database, primary_field_name.as_deref())?;
             let response = self
                 .retry_rpc(
+                    "delete",
                     || Ok(raw.clone()),
                     RetrySemantics::NonIdempotent,
                     |mut service, request| async move { service.delete(request).await },
