@@ -60,7 +60,7 @@
 //! Set `RUST_LOG=milvus_sdk=debug` to observe retry, schema-cache, and polling events. More focused
 //! targets are `milvus_sdk::retry`, `milvus_sdk::schema_cache`, and `milvus_sdk::polling`.
 //!
-//! Enable the Cargo feature `otel` and install a global [`opentelemetry::global`] tracer/meter
+//! Enable the Cargo feature `otel` and install a global `opentelemetry::global` tracer/meter
 //! provider (e.g. via `opentelemetry_sdk` and `opentelemetry-otlp`) to record every logical client
 //! operation (Search, Query, Insert, ...) as a client-kind span and a call counter / duration
 //! histogram, and to inject the W3C `traceparent`/`client_request_id` into each RPC so server-side

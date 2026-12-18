@@ -66,6 +66,11 @@ tokio::task_local! {
 /// The ID must be a non-zero, 32-character lowercase OpenTelemetry TraceID.
 /// Malformed values are omitted from both gRPC metadata and telemetry error
 /// correlation because the server would reject them as trace identifiers.
+///
+/// With the `otel` feature enabled, a current OpenTelemetry span takes precedence: its trace id is
+/// used for `client_request_id` and the W3C `traceparent`/`tracestate`, and a caller-supplied id
+/// here is ignored, so server-side Milvus telemetry stays joined to the host application's
+/// distributed trace. This helper remains the effective source when no OTel context is active.
 pub async fn with_client_request_id<F>(request_id: impl Into<String>, future: F) -> F::Output
 where
     F: Future,

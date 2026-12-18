@@ -96,6 +96,11 @@ name = "v2_ut"
 path = "tests/v2/ut/mod.rs"
 
 [[test]]
+name = "v2_ut_otel"
+path = "tests/v2/ut_otel.rs"
+required-features = ["otel"]
+
+[[test]]
 name = "v2_st"
 path = "tests/v2/st/mod.rs"
 

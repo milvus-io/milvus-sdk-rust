@@ -17,7 +17,7 @@
 //! Consumer-facing OpenTelemetry tracing and metrics (the `otel` feature).
 //!
 //! When the `otel` feature is enabled and the host application has installed a global
-//! [`opentelemetry::global`] tracer/meter provider, every logical client operation (Search, Query,
+//! `opentelemetry::global` tracer/meter provider, every logical client operation (Search, Query,
 //! Insert, Upsert, Delete, RunAnalyzer) is recorded as a client-kind span on the SDK's tracer and
 //! measured by a call counter and a duration histogram on the SDK's meter. The W3C
 //! `traceparent`/`tracestate` are injected into the gRPC metadata of every RPC attempt together
