@@ -60,8 +60,8 @@ impl ClientV2 {
         cluster_id: &str,
     ) -> Result<response::dql::QueryResponse> {
         let collection = request.collection_name.clone();
-        let telemetry = self.telemetry.begin_operation("Query", &collection);
-        let result = async {
+        let mut telemetry = self.telemetry.begin_operation("Query", &collection);
+        let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             let guarantee = self
                 .deduce_guarantee_timestamp(&database, &collection, request.consistency_level)
@@ -76,8 +76,8 @@ impl ClientV2 {
             let response = rpc_with_retry!(self, query, raw)?;
             status_to_result(&response.status)?;
             response::dql::QueryResponse::from_proto(response)
-        }
-        .await;
+        };
+        let result = telemetry.run(operation).await;
         telemetry.finish(&result);
         result
     }
@@ -103,8 +103,8 @@ impl ClientV2 {
             return Ok(response::dql::QueryResponse::empty());
         }
         let collection = request.collection_name.clone();
-        let telemetry = self.telemetry.begin_operation("Query", &collection);
-        let result = async {
+        let mut telemetry = self.telemetry.begin_operation("Query", &collection);
+        let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             let guarantee = self
                 .deduce_guarantee_timestamp(&database, &collection, request.consistency_level)
@@ -115,8 +115,8 @@ impl ClientV2 {
             let response = rpc_with_retry!(self, query, raw)?;
             status_to_result(&response.status)?;
             response::dql::QueryResponse::from_proto(response)
-        }
-        .await;
+        };
+        let result = telemetry.run(operation).await;
         telemetry.finish(&result);
         result
     }
@@ -159,8 +159,8 @@ impl ClientV2 {
         cluster_id: &str,
     ) -> Result<response::dql::SearchResponse> {
         let collection = request.collection_name.clone();
-        let telemetry = self.telemetry.begin_operation("Search", &collection);
-        let result = async {
+        let mut telemetry = self.telemetry.begin_operation("Search", &collection);
+        let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             let guarantee = self
                 .deduce_guarantee_timestamp(&database, &collection, request.consistency_level)
@@ -170,8 +170,8 @@ impl ClientV2 {
             let response = rpc_with_retry!(self, search, raw)?;
             status_to_result(&response.status)?;
             response::dql::SearchResponse::from_proto(response)
-        }
-        .await;
+        };
+        let result = telemetry.run(operation).await;
         telemetry.finish(&result);
         result
     }
@@ -193,8 +193,8 @@ impl ClientV2 {
         cluster_id: &str,
     ) -> Result<response::dql::HybridSearchResponse> {
         let collection = request.collection_name.clone();
-        let telemetry = self.telemetry.begin_operation("HybridSearch", &collection);
-        let result = async {
+        let mut telemetry = self.telemetry.begin_operation("HybridSearch", &collection);
+        let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             let guarantee = self
                 .deduce_guarantee_timestamp(&database, &collection, request.consistency_level)
@@ -204,8 +204,8 @@ impl ClientV2 {
             let response = rpc_with_retry!(self, hybrid_search, raw)?;
             status_to_result(&response.status)?;
             response::dql::SearchResponse::from_proto(response)
-        }
-        .await;
+        };
+        let result = telemetry.run(operation).await;
         telemetry.finish(&result);
         result
     }

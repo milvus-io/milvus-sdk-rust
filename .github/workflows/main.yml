@@ -182,5 +182,11 @@ jobs:
       - name: Run V2 unit tests
         run: cargo test --test v2_ut
 
+      - name: Run V2 OpenTelemetry unit tests
+        run: cargo test --features otel --lib
+
+      - name: Run V2 OpenTelemetry mock integration tests
+        run: cargo test --features otel --test v2_ut_otel
+
       - name: Run documentation tests
         run: cargo test --doc

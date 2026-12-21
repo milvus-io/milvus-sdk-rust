@@ -17,6 +17,7 @@
 
 //! Client-side operation telemetry, heartbeat delivery, and server commands.
 
+use super::otel;
 use super::SharedServices;
 use crate::proto::{common, milvus};
 use crate::v2::error::status_to_result;
@@ -65,6 +66,11 @@ tokio::task_local! {
 /// The ID must be a non-zero, 32-character lowercase OpenTelemetry TraceID.
 /// Malformed values are omitted from both gRPC metadata and telemetry error
 /// correlation because the server would reject them as trace identifiers.
+///
+/// With the `otel` feature enabled, a current OpenTelemetry span takes precedence: its trace id is
+/// used for `client_request_id` and the W3C `traceparent`/`tracestate`, and a caller-supplied id
+/// here is ignored, so server-side Milvus telemetry stays joined to the host application's
+/// distributed trace. This helper remains the effective source when no OTel context is active.
 pub async fn with_client_request_id<F>(request_id: impl Into<String>, future: F) -> F::Output
 where
     F: Future,
@@ -580,12 +586,26 @@ impl ClientTelemetry {
         operation: &'static str,
         collection: impl Into<String>,
     ) -> TelemetryOperationGuard {
+        let collection = collection.into();
+        let scope = otel::OperationScope::start(operation.to_owned(), &collection);
+        // With a consumer-facing OpenTelemetry scope active, the operation's trace id is the span's
+        // trace id so SDK telemetry records, gRPC metadata, and the host application's distributed
+        // trace all share one id. Without one, fall back to the caller-supplied `client_request_id`.
+        #[cfg(feature = "otel")]
+        let request_id = scope
+            .as_ref()
+            .and_then(|scope| scope.active_trace())
+            .map(|trace| trace.trace_id().to_owned())
+            .unwrap_or_else(current_telemetry_trace_id);
+        #[cfg(not(feature = "otel"))]
+        let request_id = current_telemetry_trace_id();
         TelemetryOperationGuard {
             telemetry: self.clone(),
             operation,
-            collection: collection.into(),
-            request_id: current_telemetry_trace_id(),
+            collection,
+            request_id,
             started: Instant::now(),
+            otel: scope,
         }
     }
 }
@@ -596,10 +616,26 @@ pub(super) struct TelemetryOperationGuard {
     collection: String,
     request_id: String,
     started: Instant,
+    otel: Option<otel::OperationScope>,
 }
 
 impl TelemetryOperationGuard {
-    pub(super) fn finish<T>(&self, result: &crate::v2::error::Result<T>) {
+    /// Runs the operation body with the operation's W3C trace context scoped to the current task
+    /// via a task-local, so the gRPC interceptor injects matching `client_request_id`/
+    /// `traceparent` headers on every RPC attempt. This does not change the ambient
+    /// `opentelemetry::Context::current()`; the operation span is parented to whatever context was
+    /// current when [`ClientTelemetry::begin_operation`] started it.
+    pub(super) async fn run<F>(&self, future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        match &self.otel {
+            Some(scope) => scope.wrap(future).await,
+            None => future.await,
+        }
+    }
+
+    pub(super) fn finish<T>(&mut self, result: &crate::v2::error::Result<T>) {
         self.telemetry.inner.record_operation(
             self.operation,
             &self.collection,
@@ -607,6 +643,9 @@ impl TelemetryOperationGuard {
             self.started.elapsed(),
             result.as_ref().err().map(ToString::to_string),
         );
+        if let Some(scope) = &mut self.otel {
+            scope.finish(result);
+        }
     }
 }
 

@@ -628,14 +628,14 @@ impl ClientV2 {
         &self,
         request: request::utility::RunAnalyzerRequest,
     ) -> Result<response::utility::RunAnalyzerResponse> {
-        let telemetry = self.telemetry.begin_operation("RunAnalyzer", "");
-        let result = async {
+        let mut telemetry = self.telemetry.begin_operation("RunAnalyzer", "");
+        let operation = async {
             let database = self.current_database();
             let response = rpc_with_retry!(self, run_analyzer, request.into_proto(&database))?;
             status_to_result(&response.status)?;
             Ok(response::utility::RunAnalyzerResponse::from_proto(response))
-        }
-        .await;
+        };
+        let result = telemetry.run(operation).await;
         telemetry.finish(&result);
         result
     }
