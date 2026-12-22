@@ -227,7 +227,9 @@ impl ClientV2 {
         request: request::dml::DeleteRequest,
     ) -> Result<response::dml::DeleteResponse> {
         let collection_name = request.collection_name.clone();
-        let mut telemetry = self.telemetry.begin_operation("Delete", &collection_name);
+        let mut telemetry = self
+            .telemetry
+            .begin_api_operation("Delete", &collection_name);
         let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             let description = self
