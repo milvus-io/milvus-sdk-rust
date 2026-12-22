@@ -27,7 +27,9 @@ mod common;
 
 use common::MockServer;
 use milvus::v2::request::dql::{QueryIteratorRequest, QueryRequest};
-use milvus::v2::TelemetryConfig;
+use milvus::v2::{
+    CollectionSchema, DataType, FieldSchema, IndexParam, IndexType, MetricType, TelemetryConfig,
+};
 use opentelemetry::trace::Status;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::reader::MetricReader;
@@ -490,6 +492,93 @@ async fn ambient_context_propagates_w3c_headers_and_tracestate() {
         .and_then(Clone::clone)
         .expect("describe_collection carried a tracestate");
     assert_eq!(tracestate, "vendor=abc");
+
+    server.shutdown().await;
+    opentelemetry::global::set_tracer_provider(
+        opentelemetry::trace::noop::NoopTracerProvider::new(),
+    );
+    opentelemetry::global::set_meter_provider(
+        opentelemetry::metrics::noop::NoopMeterProvider::new(),
+    );
+}
+
+#[tokio::test]
+async fn create_collection_emits_a_parent_span_with_child_rpc_spans() {
+    let _lock = OTEL_PROVIDER_LOCK.lock().await;
+
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(tracer_provider);
+    opentelemetry::global::set_meter_provider(
+        opentelemetry::metrics::noop::NoopMeterProvider::new(),
+    );
+
+    let server = MockServer::start_with_telemetry(TelemetryConfig::new().enabled(false)).await;
+
+    // create_collection with an index param drives the multi-stage flow: create RPC -> create_index
+    // RPC -> load_collection RPC, all nested under one API-level parent span.
+    server
+        .client
+        .create_collection(
+            milvus::v2::request::collection::CreateCollectionRequest::builder()
+                .collection_name("otel_console")
+                .schema(
+                    CollectionSchema::new()
+                        .add_field(
+                            FieldSchema::new()
+                                .name("id")
+                                .data_type(DataType::Int64)
+                                .primary_key(true),
+                        )
+                        .add_field(
+                            FieldSchema::new()
+                                .name("vector")
+                                .data_type(DataType::FloatVector)
+                                .dimension(4),
+                        ),
+                )
+                .index_param(
+                    IndexParam::new()
+                        .field_name("vector")
+                        .index_name("vector_idx")
+                        .index_type(IndexType::Flat)
+                        .metric_type(MetricType::L2),
+                )
+                .build()
+                .unwrap(),
+        )
+        .await
+        .expect("mock create collection succeeds");
+
+    let spans = span_exporter.get_finished_spans().unwrap();
+    let parent = spans
+        .iter()
+        .find(|span| {
+            span.name.as_ref() == "CreateCollection"
+                && span
+                    .attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "milvus.api")
+        })
+        .expect("an API-level parent span must cover create_collection");
+    assert!(
+        parent
+            .attributes
+            .iter()
+            .any(|kv| kv.key.as_str() == "milvus.api" && kv.value.to_string() == "true"),
+        "the create_collection parent span must carry milvus.api=true"
+    );
+    let parent_id = parent.span_context.span_id();
+    for child_name in ["CreateIndex", "LoadCollection"] {
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.name.as_ref() == child_name && span.parent_span_id == parent_id),
+            "the {child_name} RPC span must be a child of the create_collection parent span"
+        );
+    }
 
     server.shutdown().await;
     opentelemetry::global::set_tracer_provider(

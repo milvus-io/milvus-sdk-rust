@@ -354,10 +354,11 @@ where
 
 /// The pieces of an API-level parent span that a caller (e.g. an iterator) holds across its
 /// multi-stage operation and scopes over each step.
-#[cfg(feature = "otel")]
 #[derive(Clone)]
 pub(crate) struct ApiSpanHandle {
+    #[cfg(feature = "otel")]
     context: opentelemetry::Context,
+    #[cfg(feature = "otel")]
     active_trace: Option<ActiveTrace>,
 }
 
@@ -390,8 +391,14 @@ pub(crate) fn api_span_context(name: &'static str) -> Option<ApiSpanHandle> {
     })
 }
 
+#[cfg(not(feature = "otel"))]
+pub(crate) fn api_span_context(_name: &'static str) -> Option<ApiSpanHandle> {
+    None
+}
+
 /// Scopes `future` with an API-level parent span's context, so the RPC spans created inside parent
-/// under it and reuse its trace headers. Used by iterators to cover each page fetch.
+/// under it and reuse its trace headers. Used by iterators and multi-stage facades to cover each
+/// page/RPC step.
 #[cfg(feature = "otel")]
 pub(crate) async fn with_api_span_handle<F>(handle: Option<ApiSpanHandle>, future: F) -> F::Output
 where
@@ -412,6 +419,14 @@ where
         }
         None => future.await,
     }
+}
+
+#[cfg(not(feature = "otel"))]
+pub(crate) async fn with_api_span_handle<F>(_handle: Option<ApiSpanHandle>, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    future.await
 }
 
 /// Converts a snake_case RPC method name to PascalCase (e.g. `describe_collection` ->
