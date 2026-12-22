@@ -88,6 +88,16 @@ async fn main() -> Result<()> {
         .await?;
     println!("{} rows inserted.", inserted.insert_count());
 
+    // Load the collection into memory before searching; searching an unloaded collection fails
+    // with "collection not loaded" on a real Milvus server.
+    client
+        .load_collection(
+            sdk::request::collection::LoadCollectionRequest::builder()
+                .collection_name(collection)
+                .build()?,
+        )
+        .await?;
+
     let search = client
         .search(
             SearchRequest::builder()
