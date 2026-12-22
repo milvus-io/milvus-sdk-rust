@@ -145,6 +145,18 @@ impl OperationScope {
         let span_valid = span.span_context().is_valid();
         if span_valid {
             span.set_attribute(opentelemetry::KeyValue::new(RPC_SYSTEM_TAG, "grpc"));
+            // Semantic-convention attributes so dashboards render the span properly: db.system and
+            // rpc.service/rpc.method (the Aspire dashboard shows spans with rpc.system as
+            // "RPC <rpc.method>", which would otherwise render as "RPC /").
+            span.set_attribute(opentelemetry::KeyValue::new("db.system", "milvus"));
+            span.set_attribute(opentelemetry::KeyValue::new(
+                "rpc.service",
+                "milvus.proto.milvus.MilvusService",
+            ));
+            span.set_attribute(opentelemetry::KeyValue::new(
+                "rpc.method",
+                operation.clone(),
+            ));
             span.set_attribute(opentelemetry::KeyValue::new(
                 OPERATION_TAG,
                 operation.clone(),
