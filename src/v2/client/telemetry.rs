@@ -608,21 +608,6 @@ impl ClientTelemetry {
             otel: scope,
         }
     }
-
-    /// Starts an operation whose span also serves as its API-level parent span (`milvus.api=true`),
-    /// for logical operations that cover a whole multi-RPC facade.
-    pub(super) fn begin_api_operation(
-        &self,
-        operation: &'static str,
-        collection: impl Into<String>,
-    ) -> TelemetryOperationGuard {
-        let mut guard = self.begin_operation(operation, collection);
-        #[cfg(feature = "otel")]
-        if let Some(scope) = guard.otel.as_mut() {
-            scope.mark_as_api_span();
-        }
-        guard
-    }
 }
 
 pub(super) struct TelemetryOperationGuard {

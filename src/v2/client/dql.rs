@@ -60,7 +60,7 @@ impl ClientV2 {
         cluster_id: &str,
     ) -> Result<response::dql::QueryResponse> {
         let collection = request.collection_name.clone();
-        let mut telemetry = self.telemetry.begin_api_operation("Query", &collection);
+        let mut telemetry = self.telemetry.begin_operation("Query", &collection);
         let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             let guarantee = self
@@ -103,7 +103,7 @@ impl ClientV2 {
             return Ok(response::dql::QueryResponse::empty());
         }
         let collection = request.collection_name.clone();
-        let mut telemetry = self.telemetry.begin_api_operation("Query", &collection);
+        let mut telemetry = self.telemetry.begin_operation("Query", &collection);
         let operation = async {
             let database = self.effective_database(request.database_name.as_deref());
             let guarantee = self

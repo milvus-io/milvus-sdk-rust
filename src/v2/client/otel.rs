@@ -87,20 +87,17 @@ impl ActiveTrace {
     }
 }
 
-/// Context carried by an active SDK span scope: the W3C trace headers to inject (when a span was
-/// recorded), the optional API-level parent span context, and whether the current task is inside a
-/// logical operation (so the per-RPC instrumentation in `with_rpc_span` leaves those RPCs to the
-/// operation's span).
+/// Context carried by an active operation scope: the W3C trace headers to inject (when the
+/// operation's span was recorded) and the marker that the current task is inside an operation, so
+/// the per-RPC instrumentation in `with_rpc_span` leaves those RPCs to the operation's span.
 ///
-/// Stored in a single task-local so wrapping a facade embeds its future only once (nesting multiple
-/// `tokio::task_local` scopes would embed the often-large operation future once per scope and can
-/// overflow the test/application stack).
+/// Stored in a single task-local so wrapping an operation embeds its future only once (nesting
+/// multiple `tokio::task_local` scopes would embed the often-large operation future once per scope
+/// and can overflow the test/application stack).
 #[cfg(feature = "otel")]
 #[derive(Clone)]
 pub(crate) struct OperationContext {
     active_trace: Option<ActiveTrace>,
-    api_context: Option<opentelemetry::Context>,
-    logical: bool,
 }
 
 #[cfg(feature = "otel")]
@@ -139,16 +136,11 @@ impl OperationScope {
     pub(crate) fn start(operation: String, collection: &str) -> Option<Self> {
         use opentelemetry::trace::{Span, SpanKind, Tracer};
         let tracer = opentelemetry::global::tracer(SDK_NAME);
-        let parent = OPERATION_CONTEXT
-            .try_with(|context| context.api_context.clone())
-            .ok()
-            .flatten()
-            .unwrap_or_else(opentelemetry::Context::current);
         let mut span = tracer.build_with_context(
             tracer
                 .span_builder(operation.clone())
                 .with_kind(SpanKind::Client),
-            &parent,
+            &opentelemetry::Context::current(),
         );
         let span_valid = span.span_context().is_valid();
         if span_valid {
@@ -179,17 +171,6 @@ impl OperationScope {
         None
     }
 
-    /// Marks the span as an API-level parent (`milvus.api=true`), so a logical operation span that
-    /// already covers a whole multi-RPC facade also serves as its parent span.
-    #[cfg(feature = "otel")]
-    pub(crate) fn mark_as_api_span(&mut self) {
-        use opentelemetry::trace::Span;
-        if self.span_valid {
-            self.span
-                .set_attribute(opentelemetry::KeyValue::new("milvus.api", "true"));
-        }
-    }
-
     /// The W3C trace context of the operation's span, when the span was recorded.
     #[cfg(feature = "otel")]
     pub(crate) fn active_trace(&self) -> Option<ActiveTrace> {
@@ -218,8 +199,6 @@ impl OperationScope {
             .scope(
                 OperationContext {
                     active_trace: self.active_trace(),
-                    api_context: None,
-                    logical: true,
                 },
                 future,
             )
@@ -299,6 +278,17 @@ impl Drop for OperationScope {
     }
 }
 
+/// Whether the current task runs inside a logical operation scope.
+#[cfg(feature = "otel")]
+pub(crate) fn in_operation_scope() -> bool {
+    OPERATION_CONTEXT.try_with(|_| ()).is_ok()
+}
+
+#[cfg(not(feature = "otel"))]
+pub(crate) fn in_operation_scope() -> bool {
+    false
+}
+
 /// Runs one retried gRPC call (`future`) inside an operation scope, recording a client-kind span,
 /// call counter, and duration histogram for RPCs that are not already covered by a logical
 /// operation scope. RPCs made inside a logical operation (Search, Query, Insert, ...) are left to
@@ -319,24 +309,14 @@ pub(crate) async fn with_rpc_span<T, F>(operation: &'static str, future: F) -> F
 where
     F: std::future::Future<Output = crate::v2::error::Result<T>>,
 {
-    // Inside a logical operation the RPCs are covered by the operation's span; inside an API-level
-    // parent span they become children of it and reuse its trace context (no second scope, so the
-    // facade future is not embedded twice).
-    let (logical, api_context) = OPERATION_CONTEXT
-        .try_with(|context| (context.logical, context.api_context.clone()))
-        .unwrap_or((false, None));
-    if logical {
+    if in_operation_scope() {
         return future.await;
     }
     let operation = pascal_case(operation);
     match OperationScope::start(operation, "") {
         Some(scope) => {
             let mut scope = scope;
-            let result = if api_context.is_some() {
-                future.await
-            } else {
-                scope.wrap(future).await
-            };
+            let result = scope.wrap(future).await;
             scope.finish(&result);
             result
         }
@@ -348,83 +328,6 @@ where
 pub(crate) async fn with_rpc_span<T, F>(_operation: &'static str, future: F) -> F::Output
 where
     F: std::future::Future<Output = crate::v2::error::Result<T>>,
-{
-    future.await
-}
-
-/// The pieces of an API-level parent span that a caller (e.g. an iterator) holds across its
-/// multi-stage operation and scopes over each step.
-#[derive(Clone)]
-pub(crate) struct ApiSpanHandle {
-    #[cfg(feature = "otel")]
-    context: opentelemetry::Context,
-    #[cfg(feature = "otel")]
-    active_trace: Option<ActiveTrace>,
-}
-
-/// Starts an API-level parent span and returns a handle holding it. The span is ended when the last
-/// reference to the handle's context drops (the SDK span's `Drop` ends and exports it), so an
-/// iterator can hold the handle for the whole iteration and end it on completion or drop. With no
-/// tracer provider registered returns `None`.
-#[cfg(feature = "otel")]
-pub(crate) fn api_span_context(name: &'static str) -> Option<ApiSpanHandle> {
-    use opentelemetry::trace::{Span, SpanKind, TraceContextExt, Tracer};
-    let tracer = opentelemetry::global::tracer(SDK_NAME);
-    let mut span = tracer.build_with_context(
-        tracer.span_builder(name).with_kind(SpanKind::Client),
-        &opentelemetry::Context::current(),
-    );
-    if !span.span_context().is_valid() {
-        return None;
-    }
-    span.set_attribute(opentelemetry::KeyValue::new("milvus.api", "true"));
-    let state = span.span_context().trace_state().header();
-    let active_trace = Some(ActiveTrace {
-        trace_id: span.span_context().trace_id().to_string(),
-        traceparent: w3c_traceparent(span.span_context()),
-        tracestate: (!state.is_empty()).then_some(state),
-    });
-    let context = opentelemetry::Context::current_with_span(span);
-    Some(ApiSpanHandle {
-        context,
-        active_trace,
-    })
-}
-
-#[cfg(not(feature = "otel"))]
-pub(crate) fn api_span_context(_name: &'static str) -> Option<ApiSpanHandle> {
-    None
-}
-
-/// Scopes `future` with an API-level parent span's context, so the RPC spans created inside parent
-/// under it and reuse its trace headers. Used by iterators and multi-stage facades to cover each
-/// page/RPC step.
-#[cfg(feature = "otel")]
-pub(crate) async fn with_api_span_handle<F>(handle: Option<ApiSpanHandle>, future: F) -> F::Output
-where
-    F: std::future::Future,
-{
-    match handle {
-        Some(api) => {
-            OPERATION_CONTEXT
-                .scope(
-                    OperationContext {
-                        active_trace: api.active_trace,
-                        api_context: Some(api.context),
-                        logical: false,
-                    },
-                    future,
-                )
-                .await
-        }
-        None => future.await,
-    }
-}
-
-#[cfg(not(feature = "otel"))]
-pub(crate) async fn with_api_span_handle<F>(_handle: Option<ApiSpanHandle>, future: F) -> F::Output
-where
-    F: std::future::Future,
 {
     future.await
 }

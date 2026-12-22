@@ -26,10 +26,8 @@
 mod common;
 
 use common::MockServer;
-use milvus::v2::request::dql::{QueryIteratorRequest, QueryRequest};
-use milvus::v2::{
-    CollectionSchema, DataType, FieldSchema, IndexParam, IndexType, MetricType, TelemetryConfig,
-};
+use milvus::v2::request::dql::QueryRequest;
+use milvus::v2::TelemetryConfig;
 use opentelemetry::trace::Status;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::reader::MetricReader;
@@ -188,10 +186,6 @@ async fn otel_span_trace_headers_and_metrics_are_emitted_and_correlated() {
     assert!(attrs.contains(&("milvus.operation".to_owned(), "Query".to_owned())));
     assert!(attrs.contains(&("db.collection.name".to_owned(), "books".to_owned())));
     assert!(attrs.contains(&("status".to_owned(), "ok".to_owned())));
-    assert!(
-        attrs.contains(&("milvus.api".to_owned(), "true".to_owned())),
-        "the Query operation span must also serve as its API-level parent span"
-    );
     assert!(
         matches!(span.status, Status::Ok),
         "successful query must be an ok span"
@@ -492,167 +486,6 @@ async fn ambient_context_propagates_w3c_headers_and_tracestate() {
         .and_then(Clone::clone)
         .expect("describe_collection carried a tracestate");
     assert_eq!(tracestate, "vendor=abc");
-
-    server.shutdown().await;
-    opentelemetry::global::set_tracer_provider(
-        opentelemetry::trace::noop::NoopTracerProvider::new(),
-    );
-    opentelemetry::global::set_meter_provider(
-        opentelemetry::metrics::noop::NoopMeterProvider::new(),
-    );
-}
-
-#[tokio::test]
-async fn create_collection_emits_a_parent_span_with_child_rpc_spans() {
-    let _lock = OTEL_PROVIDER_LOCK.lock().await;
-
-    let span_exporter = InMemorySpanExporter::default();
-    let tracer_provider = SdkTracerProvider::builder()
-        .with_simple_exporter(span_exporter.clone())
-        .build();
-    opentelemetry::global::set_tracer_provider(tracer_provider);
-    opentelemetry::global::set_meter_provider(
-        opentelemetry::metrics::noop::NoopMeterProvider::new(),
-    );
-
-    let server = MockServer::start_with_telemetry(TelemetryConfig::new().enabled(false)).await;
-
-    // create_collection with an index param drives the multi-stage flow: create RPC -> create_index
-    // RPC -> load_collection RPC, all nested under one API-level parent span.
-    server
-        .client
-        .create_collection(
-            milvus::v2::request::collection::CreateCollectionRequest::builder()
-                .collection_name("otel_console")
-                .schema(
-                    CollectionSchema::new()
-                        .add_field(
-                            FieldSchema::new()
-                                .name("id")
-                                .data_type(DataType::Int64)
-                                .primary_key(true),
-                        )
-                        .add_field(
-                            FieldSchema::new()
-                                .name("vector")
-                                .data_type(DataType::FloatVector)
-                                .dimension(4),
-                        ),
-                )
-                .index_param(
-                    IndexParam::new()
-                        .field_name("vector")
-                        .index_name("vector_idx")
-                        .index_type(IndexType::Flat)
-                        .metric_type(MetricType::L2),
-                )
-                .build()
-                .unwrap(),
-        )
-        .await
-        .expect("mock create collection succeeds");
-
-    let spans = span_exporter.get_finished_spans().unwrap();
-    let parent = spans
-        .iter()
-        .find(|span| {
-            span.name.as_ref() == "CreateCollection"
-                && span
-                    .attributes
-                    .iter()
-                    .any(|kv| kv.key.as_str() == "milvus.api")
-        })
-        .expect("an API-level parent span must cover create_collection");
-    assert!(
-        parent
-            .attributes
-            .iter()
-            .any(|kv| kv.key.as_str() == "milvus.api" && kv.value.to_string() == "true"),
-        "the create_collection parent span must carry milvus.api=true"
-    );
-    let parent_id = parent.span_context.span_id();
-    for child_name in ["CreateIndex", "LoadCollection"] {
-        assert!(
-            spans
-                .iter()
-                .any(|span| span.name.as_ref() == child_name && span.parent_span_id == parent_id),
-            "the {child_name} RPC span must be a child of the create_collection parent span"
-        );
-    }
-
-    server.shutdown().await;
-    opentelemetry::global::set_tracer_provider(
-        opentelemetry::trace::noop::NoopTracerProvider::new(),
-    );
-    opentelemetry::global::set_meter_provider(
-        opentelemetry::metrics::noop::NoopMeterProvider::new(),
-    );
-}
-
-#[tokio::test]
-async fn iterator_emits_a_parent_span_with_child_page_spans() {
-    let _lock = OTEL_PROVIDER_LOCK.lock().await;
-
-    let span_exporter = InMemorySpanExporter::default();
-    let tracer_provider = SdkTracerProvider::builder()
-        .with_simple_exporter(span_exporter.clone())
-        .build();
-    opentelemetry::global::set_tracer_provider(tracer_provider);
-    opentelemetry::global::set_meter_provider(
-        opentelemetry::metrics::noop::NoopMeterProvider::new(),
-    );
-
-    let server = MockServer::start_with_telemetry(TelemetryConfig::new().enabled(false)).await;
-
-    // The mock returns up to 3 rows for "books", so a batch size of 1 drives multiple pages.
-    let mut iterator = server
-        .client
-        .query_iterator(
-            QueryIteratorRequest::builder()
-                .query(
-                    QueryRequest::builder()
-                        .collection_name("books")
-                        .filter("id >= 0")
-                        .build()
-                        .unwrap(),
-                )
-                .batch_size(1)
-                .limit(3)
-                .build()
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    while iterator.next().await.unwrap().is_some() {}
-    iterator.close().await.unwrap();
-
-    // One API-level parent span covers the whole iteration, and every page RPC span nests under it.
-    let spans = span_exporter.get_finished_spans().unwrap();
-    let parent = spans
-        .iter()
-        .find(|span| span.name.as_ref() == "QueryIterator")
-        .expect("an API-level parent span must cover the whole iteration");
-    assert!(
-        parent
-            .attributes
-            .iter()
-            .any(|kv| kv.key.as_str() == "milvus.api" && kv.value.to_string() == "true"),
-        "the iterator parent span must carry milvus.api=true"
-    );
-    let page_spans: Vec<_> = spans
-        .iter()
-        .filter(|span| span.name.as_ref() == "Query")
-        .collect();
-    assert!(
-        page_spans.len() >= 2,
-        "multi-page iteration must emit child page RPC spans"
-    );
-    assert!(
-        page_spans
-            .iter()
-            .any(|page| { page.parent_span_id == parent.span_context.span_id() }),
-        "the pages fetched through next() must be children of the iterator parent span"
-    );
 
     server.shutdown().await;
     opentelemetry::global::set_tracer_provider(

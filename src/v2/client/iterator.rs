@@ -66,8 +66,6 @@ pub struct QueryIterator {
     cache: Option<response::dql::QueryResponse>,
     finished: bool,
     closed: Option<Arc<AtomicBool>>,
-    #[cfg(feature = "otel")]
-    api_span: Option<super::otel::ApiSpanHandle>,
 }
 
 impl QueryIterator {
@@ -86,8 +84,6 @@ impl QueryIterator {
             cache: None,
             finished: true,
             closed: None,
-            #[cfg(feature = "otel")]
-            api_span: None,
         }
     }
 
@@ -113,33 +109,8 @@ impl QueryIterator {
     /// Retrieves the next query-result batch, or `None` when iteration is complete.
     ///
     /// Pages advance a primary-key cursor and are decoded on demand rather than materializing the
-    /// entire result set. The whole iteration is covered by one API-level parent span (`milvus.api`),
-    /// so every page's RPC span nests under it.
+    /// entire result set.
     pub async fn next(&mut self) -> Result<Option<response::dql::QueryResponse>> {
-        #[cfg(feature = "otel")]
-        {
-            if self.api_span.is_none() && !self.finished {
-                self.api_span = super::otel::api_span_context("QueryIterator");
-            }
-            let handle = self.api_span.clone();
-            let result = match handle {
-                Some(handle) => {
-                    super::otel::with_api_span_handle(Some(handle), self.next_inner()).await
-                }
-                None => self.next_inner().await,
-            };
-            if result.as_ref().map(|page| page.is_none()).unwrap_or(true) {
-                self.api_span = None;
-            }
-            result
-        }
-        #[cfg(not(feature = "otel"))]
-        {
-            self.next_inner().await
-        }
-    }
-
-    async fn next_inner(&mut self) -> Result<Option<response::dql::QueryResponse>> {
         self.ensure_session_open()?;
         if self.finished || self.remaining == Some(0) {
             return Ok(None);
@@ -633,8 +604,6 @@ pub struct SearchIteratorV2 {
     external_filter_func: Option<Arc<SearchIteratorFilter>>,
     finished: bool,
     closed: Option<Arc<AtomicBool>>,
-    #[cfg(feature = "otel")]
-    api_span: Option<super::otel::ApiSpanHandle>,
 }
 
 impl SearchIteratorV2 {
@@ -650,8 +619,6 @@ impl SearchIteratorV2 {
             external_filter_func: None,
             finished: true,
             closed: None,
-            #[cfg(feature = "otel")]
-            api_span: None,
         }
     }
 
@@ -679,33 +646,8 @@ impl SearchIteratorV2 {
     ///
     /// When a page filter is configured, surviving hits are accumulated across server pages
     /// until the batch is filled, mirroring the C++/pymilvus `externalFilterFunc` batching; rows
-    /// keep the server order. The whole iteration is covered by one API-level parent span
-    /// (`milvus.api`), so every page's RPC span nests under it.
+    /// keep the server order.
     pub async fn next(&mut self) -> Result<Option<response::dql::SearchResponse>> {
-        #[cfg(feature = "otel")]
-        {
-            if self.api_span.is_none() && !self.finished {
-                self.api_span = super::otel::api_span_context("SearchIterator");
-            }
-            let handle = self.api_span.clone();
-            let result = match handle {
-                Some(handle) => {
-                    super::otel::with_api_span_handle(Some(handle), self.next_inner()).await
-                }
-                None => self.next_inner().await,
-            };
-            if result.as_ref().map(|page| page.is_none()).unwrap_or(true) {
-                self.api_span = None;
-            }
-            result
-        }
-        #[cfg(not(feature = "otel"))]
-        {
-            self.next_inner().await
-        }
-    }
-
-    async fn next_inner(&mut self) -> Result<Option<response::dql::SearchResponse>> {
         self.ensure_session_open()?;
         if self.finished || self.remaining == Some(0) {
             return Ok(None);
@@ -1056,8 +998,6 @@ impl ClientV2 {
             cache: None,
             finished: false,
             closed: None,
-            #[cfg(feature = "otel")]
-            api_span: None,
         };
         // A request offset is consumed by the initial seek; resuming from a captured cursor must
         // not re-apply it (the cursor already positions past the previously consumed rows),
@@ -1163,8 +1103,6 @@ impl ClientV2 {
                 external_filter_func,
                 finished: false,
                 closed: None,
-                #[cfg(feature = "otel")]
-                api_span: None,
             }));
         }
 

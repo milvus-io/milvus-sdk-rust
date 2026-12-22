@@ -55,11 +55,6 @@ impl ClientV2 {
         &self,
         request: impl Into<request::collection::CreateCollectionRequest>,
     ) -> Result<()> {
-        // API-level parent span (milvus.api=true) covering the multi-stage create-collection flow
-        // (create RPC + optional create_index/load_collection). Each internal call is scoped under
-        // it individually (not the whole facade future) so the large facade future is not embedded
-        // twice and the test/application stack stays bounded.
-        let api = super::otel::api_span_context("CreateCollection");
         let mut request = request.into();
         let database = self.current_database();
         let effective_database = self.effective_database(request.database_name.as_deref());
@@ -82,37 +77,17 @@ impl ClientV2 {
             Some((index_request, load_request))
         };
         let raw = request.into_proto(&database)?;
-        let status = match &api {
-            Some(api) => {
-                super::otel::with_api_span_handle(Some(api.clone()), async {
-                    status_rpc_with_retry!(Idempotent, self, create_collection, raw)
-                })
-                .await?
-            }
-            None => status_rpc_with_retry!(Idempotent, self, create_collection, raw)?,
-        };
-        self.status(status)?;
+        self.status(status_rpc_with_retry!(
+            Idempotent,
+            self,
+            create_collection,
+            raw
+        )?)?;
         self.remove_collection_description(&effective_database, &collection_name);
 
         if let Some((index_request, load_request)) = follow_up {
-            match &api {
-                Some(api) => {
-                    super::otel::with_api_span_handle(
-                        Some(api.clone()),
-                        self.create_index(index_request),
-                    )
-                    .await?;
-                    super::otel::with_api_span_handle(
-                        Some(api.clone()),
-                        self.load_collection(load_request),
-                    )
-                    .await?;
-                }
-                None => {
-                    self.create_index(index_request).await?;
-                    self.load_collection(load_request).await?;
-                }
-            }
+            self.create_index(index_request).await?;
+            self.load_collection(load_request).await?;
         }
         Ok(())
     }
