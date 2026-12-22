@@ -109,6 +109,7 @@ tokio::task_local! {
 #[cfg(feature = "otel")]
 pub(crate) struct OperationScope {
     operation: String,
+    collection: String,
     span: opentelemetry::global::BoxedSpan,
     span_valid: bool,
     instruments: Instruments,
@@ -170,6 +171,7 @@ impl OperationScope {
         }
         Some(Self {
             operation,
+            collection: collection.to_owned(),
             span,
             span_valid,
             instruments: instruments(),
@@ -256,10 +258,19 @@ impl OperationScope {
     /// Records the call counter and duration histogram for `outcome`.
     #[cfg(feature = "otel")]
     fn record_metrics(&self, outcome: &str, elapsed: std::time::Duration) {
-        let attributes = [
+        let mut attributes = vec![
             opentelemetry::KeyValue::new(OPERATION_TAG, self.operation.clone()),
             opentelemetry::KeyValue::new(STATUS_TAG, outcome.to_owned()),
         ];
+        // Per-collection breakdown on the consumer-facing metrics; collection names are unbounded
+        // user input, so a deployment with many collections inflates metric cardinality - collectors
+        // can drop the dimension with an OTel metric View (matching the C# SDK).
+        if !self.collection.is_empty() {
+            attributes.push(opentelemetry::KeyValue::new(
+                COLLECTION_TAG,
+                self.collection.clone(),
+            ));
+        }
         self.instruments.calls.add(1, &attributes);
         self.instruments
             .duration

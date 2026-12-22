@@ -494,4 +494,9 @@ async fn ambient_context_propagates_w3c_headers_and_tracestate() {
     opentelemetry::global::set_meter_provider(
         opentelemetry::metrics::noop::NoopMeterProvider::new(),
     );
+    // Restore the default no-op propagator so the mutation does not leak into later tests in this
+    // binary (mirroring the provider restores above).
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry::trace::noop::NoopTextMapPropagator::new(),
+    );
 }
