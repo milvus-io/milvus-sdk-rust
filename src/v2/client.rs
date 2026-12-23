@@ -87,6 +87,7 @@ macro_rules! rpc_with_retry {
         let request = $request;
         $client
             .retry_rpc(
+                stringify!($method),
                 || Ok(request.clone()),
                 $crate::v2::client::RetrySemantics::$semantics,
                 |mut service, request| async move { service.$method(request).await },
@@ -104,6 +105,7 @@ macro_rules! status_rpc_with_retry {
         let request = $request;
         $client
             .retry_rpc(
+                stringify!($method),
                 || Ok(request.clone()),
                 $crate::v2::client::RetrySemantics::Idempotent,
                 |mut service, request| async move { service.$method(request).await },
@@ -115,6 +117,7 @@ macro_rules! status_rpc_with_retry {
         let request = $request;
         $client
             .retry_rpc(
+                stringify!($method),
                 || Ok(request.clone()),
                 $crate::v2::client::RetrySemantics::NonIdempotent,
                 |mut service, request| async move { service.$method(request).await },
@@ -135,6 +138,7 @@ mod global_cluster;
 mod index;
 mod internal;
 mod iterator;
+mod otel;
 mod partition;
 mod rbac;
 mod resource_group;
@@ -258,9 +262,19 @@ impl Interceptor for V2Interceptor {
                 .metadata_mut()
                 .insert("client-request-unixmsec", value);
         }
-        // Only validated lowercase non-zero OTel TraceIDs reach this point. Malformed
-        // caller values are omitted because the server would ignore them as trace IDs.
-        if let Some(request_id) = telemetry::current_client_request_id() {
+        // Consumer-facing OpenTelemetry (`otel` feature): when the current context carries a valid
+        // W3C trace context, inject the matching trace id into `client_request_id` plus the W3C
+        // `traceparent`/`tracestate` headers, so server-side Milvus telemetry joins the same
+        // distributed trace. The span is captured by the enclosing operation scope (`otel` feature)
+        // or inherited from the host application's ambient context. Without a valid context the
+        // request falls through to the caller-supplied `client_request_id`.
+        if let Some(headers) = otel::trace_headers() {
+            for (key, value) in headers {
+                if let Ok(value) = value.parse() {
+                    request.metadata_mut().insert(key, value);
+                }
+            }
+        } else if let Some(request_id) = telemetry::current_client_request_id() {
             if !request_id.is_empty() {
                 if let Ok(value) = request_id.parse() {
                     request.metadata_mut().insert("client_request_id", value);
@@ -517,6 +531,7 @@ impl ClientV2 {
 
     async fn retry_rpc<Req, Resp, MakeRequest, Call, CallFuture, GetStatus>(
         &self,
+        operation: &'static str,
         mut make_request: MakeRequest,
         semantics: RetrySemantics,
         mut call: Call,
@@ -528,20 +543,24 @@ impl ClientV2 {
         CallFuture: Future<Output = std::result::Result<Response<Resp>, Status>>,
         GetStatus: Fn(&Resp) -> Option<crate::proto::common::Status>,
     {
-        self.retry_call(
-            || {
-                let service = self.service.read().milvus.clone();
-                let request = self.rpc_request(make_request()?);
-                Ok(call(service, request))
-            },
-            Some(get_status),
-            semantics,
+        otel::with_rpc_span(
+            operation,
+            self.retry_call(
+                || {
+                    let service = self.service.read().milvus.clone();
+                    let request = self.rpc_request(make_request()?);
+                    Ok(call(service, request))
+                },
+                Some(get_status),
+                semantics,
+            ),
         )
         .await
     }
 
     async fn retry_transport<Req, Resp, Call, CallFuture>(
         &self,
+        operation: &'static str,
         request: Req,
         apply_rpc_timeout: bool,
         mut call: Call,
@@ -551,18 +570,21 @@ impl ClientV2 {
         Call: FnMut(Service, Request<Req>) -> CallFuture,
         CallFuture: Future<Output = std::result::Result<Response<Resp>, Status>>,
     {
-        self.retry_call(
-            || {
-                let service = self.service.read().milvus.clone();
-                let request = if apply_rpc_timeout {
-                    self.rpc_request(request.clone())
-                } else {
-                    Request::new(request.clone())
-                };
-                Ok(call(service, request))
-            },
-            None::<fn(&Resp) -> Option<crate::proto::common::Status>>,
-            RetrySemantics::Idempotent,
+        otel::with_rpc_span(
+            operation,
+            self.retry_call(
+                || {
+                    let service = self.service.read().milvus.clone();
+                    let request = if apply_rpc_timeout {
+                        self.rpc_request(request.clone())
+                    } else {
+                        Request::new(request.clone())
+                    };
+                    Ok(call(service, request))
+                },
+                None::<fn(&Resp) -> Option<crate::proto::common::Status>>,
+                RetrySemantics::Idempotent,
+            ),
         )
         .await
     }
@@ -1421,6 +1443,7 @@ mod retry_tests {
 
         let result = client
             .retry_rpc(
+                "test_rpc",
                 move || Ok(observed_builds.fetch_add(1, Ordering::SeqCst) + 1),
                 RetrySemantics::NonIdempotent,
                 move |_service, request| {

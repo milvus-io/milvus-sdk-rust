@@ -104,6 +104,8 @@ run_non_server_tests() {
   check_tutorials
   cargo test --lib -- --test-threads=4
   cargo test --test v2_ut -- --test-threads=4
+  cargo test --features otel --lib -- --test-threads=4
+  cargo test --features otel --test v2_ut_otel -- --test-threads=4
   cargo test --doc
 }
 
@@ -115,6 +117,8 @@ run_non_server_coverage_tests() {
   cargo llvm-cov clean --workspace
   cargo llvm-cov --workspace --no-report --lib -- --test-threads=4
   cargo llvm-cov --workspace --no-report --test v2_ut -- --test-threads=4
+  cargo llvm-cov --workspace --no-report --features otel --lib -- --test-threads=4
+  cargo llvm-cov --workspace --no-report --features otel --test v2_ut_otel -- --test-threads=4
   cargo test --doc
 }
 
