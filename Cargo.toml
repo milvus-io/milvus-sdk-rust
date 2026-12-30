@@ -185,6 +185,10 @@ name = "v2_dynamic_field"
 path = "examples/v2/dynamic_field.rs"
 
 [[example]]
+name = "v2_execute_dql"
+path = "examples/v2/execute_dql.rs"
+
+[[example]]
 name = "v2_filter_template"
 path = "examples/v2/filter_template.rs"
 

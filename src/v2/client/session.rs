@@ -19,10 +19,10 @@
 use super::{ClientV2, QueryIterator, SearchIterator};
 use crate::v2::error::{Error, Result};
 use crate::v2::request::dql::{
-    GetRequest, HybridSearchRequest, QueryIteratorRequest, QueryRequest, SearchIteratorRequest,
-    SearchRequest,
+    ExecuteDqlRequest, GetRequest, HybridSearchRequest, QueryIteratorRequest, QueryRequest,
+    SearchIteratorRequest, SearchRequest,
 };
-use crate::v2::response::dql::{GetResponse, QueryResponse, SearchResponse};
+use crate::v2::response::dql::{ExecuteDqlResponse, GetResponse, QueryResponse, SearchResponse};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -89,6 +89,14 @@ impl MilvusClientV2Session {
         self.ensure_open()?;
         self.client
             .get_with_cluster(request, &self.cluster_id)
+            .await
+    }
+
+    /// Executes an ordered batch of read-only searches in the target cluster.
+    pub async fn execute_dql(&self, request: ExecuteDqlRequest) -> Result<ExecuteDqlResponse> {
+        self.ensure_open()?;
+        self.client
+            .execute_dql_with_cluster(request, &self.cluster_id)
             .await
     }
 

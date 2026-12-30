@@ -647,3 +647,229 @@ async fn get_with_empty_ids_short_circuits_without_rpc() {
     assert_eq!(server.service.call_count("query"), 0);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn execute_dql_runs_a_batched_search_rpc() {
+    let server = MockServer::start().await;
+
+    let response = server
+        .client
+        .execute_dql(
+            ExecuteDqlRequest::builder()
+                .requests(vec![
+                    SearchRequest::builder()
+                        .collection_name("books")
+                        .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+                        .limit(5)
+                        .build()
+                        .expect("valid search request"),
+                    SearchRequest::builder()
+                        .collection_name("books")
+                        .vectors(SearchVectors::Float(vec![vec![0.3, 0.4]]))
+                        .limit(5)
+                        .build()
+                        .expect("valid search request"),
+                ])
+                .max_concurrency(2)
+                .timeout_ms(1_000)
+                .build()
+                .expect("valid execute_dql request"),
+        )
+        .await
+        .expect("mock execute_dql succeeds");
+
+    assert_eq!(response.len(), 2);
+    assert!(response.results()[0].ok());
+    assert!(response.results()[1].ok());
+    let first = response
+        .results()
+        .first()
+        .expect("one result per request")
+        .result()
+        .expect("item result present");
+    assert_eq!(first.results().get_results().len(), 1);
+
+    assert_eq!(server.service.call_count("execute_dql"), 1);
+    let request = server.service.request_text("execute_dql");
+    assert!(
+        request.contains("max_concurrency: 2"),
+        "execute_dql request must carry max_concurrency: {request}"
+    );
+    server.assert_request_contains("execute_dql", &["timeout_ms: Some(1000)"]);
+
+    assert!(ExecuteDqlRequest::builder().build().is_err());
+    assert!(ExecuteDqlRequest::builder()
+        .requests(vec![SearchRequest::builder()
+            .collection_name("books")
+            .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+            .build()
+            .expect("valid search request")])
+        .timeout_ms(-1)
+        .build()
+        .is_err());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn execute_dql_preserves_per_item_failures() {
+    let server = MockServer::start().await;
+
+    let response = server
+        .client
+        .execute_dql(
+            ExecuteDqlRequest::builder()
+                .requests(vec![
+                    SearchRequest::builder()
+                        .collection_name("books")
+                        .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+                        .filter("fail_execute_dql_item")
+                        .limit(5)
+                        .build()
+                        .expect("valid search request"),
+                    SearchRequest::builder()
+                        .collection_name("books")
+                        .vectors(SearchVectors::Float(vec![vec![0.3, 0.4]]))
+                        .limit(5)
+                        .build()
+                        .expect("valid search request"),
+                ])
+                .build()
+                .expect("valid execute_dql request"),
+        )
+        .await
+        .expect("mock execute_dql succeeds");
+
+    assert_eq!(response.len(), 2);
+    let failed = &response.results()[0];
+    assert!(!failed.ok());
+    assert!(failed.result().is_none());
+    let error = failed
+        .error()
+        .expect("failed item carries its server error");
+    assert!(
+        error.to_string().contains("boom"),
+        "unexpected per-item error: {error}"
+    );
+    let succeeded = &response.results()[1];
+    assert!(succeeded.ok());
+    assert_eq!(
+        succeeded
+            .result()
+            .expect("ok item has a result")
+            .results()
+            .get_results()
+            .len(),
+        1
+    );
+    assert_eq!(server.service.call_count("execute_dql"), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn execute_dql_resolves_each_item_database_and_collection() {
+    let server = MockServer::start().await;
+    server.service.seed_collection(
+        "analytics",
+        "logs",
+        milvus::proto::schema::CollectionSchema {
+            name: "logs".into(),
+            fields: vec![
+                milvus::proto::schema::FieldSchema {
+                    field_id: 100,
+                    name: "id".into(),
+                    is_primary_key: true,
+                    data_type: milvus::proto::schema::DataType::Int64 as i32,
+                    ..Default::default()
+                },
+                milvus::proto::schema::FieldSchema {
+                    field_id: 101,
+                    name: "vector".into(),
+                    data_type: milvus::proto::schema::DataType::FloatVector as i32,
+                    type_params: vec![milvus::proto::common::KeyValuePair {
+                        key: "dim".into(),
+                        value: "2".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+
+    let response = server
+        .client
+        .execute_dql(
+            ExecuteDqlRequest::builder()
+                .requests(vec![
+                    SearchRequest::builder()
+                        .database_name("default")
+                        .collection_name("books")
+                        .vector_field("vector")
+                        .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+                        .limit(5)
+                        .build()
+                        .expect("valid search request"),
+                    SearchRequest::builder()
+                        .database_name("analytics")
+                        .collection_name("logs")
+                        .vector_field("vector")
+                        .vectors(SearchVectors::Float(vec![vec![0.3, 0.4]]))
+                        .limit(5)
+                        .build()
+                        .expect("valid search request"),
+                ])
+                .build()
+                .expect("valid execute_dql request"),
+        )
+        .await
+        .expect("mock execute_dql succeeds");
+
+    assert_eq!(response.len(), 2);
+    assert!(response.results()[0].ok());
+    assert!(response.results()[1].ok());
+    assert_eq!(server.service.call_count("execute_dql"), 1);
+    let request = server.service.request_text("execute_dql");
+    assert!(
+        request.contains("db_name: \"default\""),
+        "the first item must resolve to the default database: {request}"
+    );
+    assert!(
+        request.contains("db_name: \"analytics\""),
+        "the second item must resolve to the analytics database: {request}"
+    );
+    assert!(
+        request.contains("collection_name: \"logs\""),
+        "each item must keep its own collection: {request}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn execute_dql_surfaces_an_outer_status_failure() {
+    let server = MockServer::start().await;
+
+    let error = server
+        .client
+        .execute_dql(
+            ExecuteDqlRequest::builder()
+                .requests(vec![SearchRequest::builder()
+                    .collection_name("books")
+                    .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+                    .filter("fail_execute_dql_outer")
+                    .limit(5)
+                    .build()
+                    .expect("valid search request")])
+                .build()
+                .expect("valid execute_dql request"),
+        )
+        .await
+        .expect_err("an outer ExecuteDQL failure must surface as an error");
+
+    assert!(
+        error.to_string().contains("outer boom"),
+        "unexpected outer execute_dql error: {error}"
+    );
+    assert_eq!(server.service.call_count("execute_dql"), 1);
+    server.shutdown().await;
+}

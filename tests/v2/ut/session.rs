@@ -103,6 +103,52 @@ async fn session_routes_dql_requests_to_the_target_cluster() {
 }
 
 #[tokio::test]
+async fn session_execute_dql_routes_items_to_the_target_cluster() {
+    let server = MockServer::start().await;
+    let session = server
+        .client
+        .session("cluster-a")
+        .expect("valid cluster id");
+
+    session
+        .execute_dql(
+            ExecuteDqlRequest::builder()
+                .requests(vec![
+                    SearchRequest::builder()
+                        .collection_name("books")
+                        .vector_field("vector")
+                        .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+                        .limit(3)
+                        .build()
+                        .expect("valid request"),
+                    SearchRequest::builder()
+                        .collection_name("books")
+                        .vector_field("vector")
+                        .vectors(SearchVectors::Float(vec![vec![0.3, 0.4]]))
+                        .limit(3)
+                        .build()
+                        .expect("valid request"),
+                ])
+                .build()
+                .expect("valid request"),
+        )
+        .await
+        .expect("mock execute_dql succeeds");
+
+    server.assert_called("execute_dql");
+    let request = server.service.request_text("execute_dql");
+    assert!(
+        request.contains("cluster-a"),
+        "the execute_dql request must carry the session cluster_id: {request}"
+    );
+    assert!(
+        request.matches("cluster_id").count() >= 2,
+        "each execute_dql item must carry the session cluster_id: {request}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn session_requests_never_carry_another_sessions_cluster_id() {
     let server = MockServer::start().await;
     let session_a = server

@@ -210,6 +210,86 @@ impl ClientV2 {
         result
     }
 
+    /// Executes an ordered batch of read-only search requests in a single RPC.
+    ///
+    /// Each item may target a different database (via `database_name`) and collection. The
+    /// response holds one per-request result in input order, and individual items can fail
+    /// independently of the rest of the batch.
+    ///
+    /// Guarantee timestamps are deduced per item, so a batch spanning uncached collections pays
+    /// one schema lookup per collection (cached process-wide after the first).
+    ///
+    /// ```
+    /// # use milvus::v2::prelude::*;
+    /// # use milvus::v2::error::Result;
+    /// # async fn example(client: &ClientV2) -> Result<()> {
+    /// let request = ExecuteDqlRequest::builder()
+    ///     .requests(vec![
+    ///         SearchRequest::builder()
+    ///             .collection_name("books")
+    ///             .vectors(SearchVectors::Float(vec![vec![0.1, 0.2, 0.3, 0.4]]))
+    ///             .limit(5)
+    ///             .build()?,
+    ///     ])
+    ///     .build()?;
+    /// let response = client.execute_dql(request).await?;
+    /// for item in response.results() {
+    ///     println!("ok = {}", item.ok());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn execute_dql(
+        &self,
+        request: request::dql::ExecuteDqlRequest,
+    ) -> Result<response::dql::ExecuteDqlResponse> {
+        self.execute_dql_with_cluster(request, "").await
+    }
+
+    pub(super) async fn execute_dql_with_cluster(
+        &self,
+        request: request::dql::ExecuteDqlRequest,
+        cluster_id: &str,
+    ) -> Result<response::dql::ExecuteDqlResponse> {
+        let request::dql::ExecuteDqlRequest {
+            requests,
+            max_concurrency,
+            timeout_ms,
+        } = request;
+        let expected = requests.len();
+        // The RPC is an ordered batch that may span several databases and collections, so
+        // telemetry is attributed to a constant batch label rather than the first item only.
+        let collection = "_batch".to_owned();
+        let mut telemetry = self.telemetry.begin_operation("ExecuteDql", &collection);
+        let operation = async {
+            let mut item_protos = Vec::with_capacity(expected);
+            for item in requests {
+                let database = self.effective_database(item.database_name().as_deref());
+                let guarantee = self
+                    .deduce_guarantee_timestamp(
+                        &database,
+                        item.collection_name(),
+                        item.consistency_level(),
+                    )
+                    .await?;
+                let mut proto = item.into_proto(&database, guarantee)?;
+                set_cluster_param(&mut proto.search_params, cluster_id);
+                item_protos.push(proto);
+            }
+            let raw = request::dql::ExecuteDqlRequest::into_proto(
+                item_protos,
+                max_concurrency,
+                timeout_ms,
+            );
+            let response = rpc_with_retry!(self, execute_dql, raw)?;
+            status_to_result(&response.status)?;
+            response::dql::ExecuteDqlResponse::from_proto(response, expected)
+        };
+        let result = telemetry.run(operation).await;
+        telemetry.finish(&result);
+        result
+    }
+
     async fn primary_field_name(&self, database: &str, collection: &str) -> Result<String> {
         let description = self
             .get_collection_description(database, collection)
