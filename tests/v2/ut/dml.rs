@@ -171,6 +171,220 @@ async fn column_based_insert_and_upsert_reject_zero_rows_before_rpc() {
 }
 
 #[tokio::test]
+async fn write_condition_reaches_the_upsert_wire() {
+    let server = MockServer::start().await;
+
+    let response = server
+        .client
+        .upsert(
+            UpsertRequest::builder()
+                .insert(
+                    InsertRequest::builder()
+                        .collection_name("books")
+                        .columns(vec![
+                            FieldData::Int64 {
+                                name: "id".into(),
+                                values: vec![1],
+                            },
+                            FieldData::Int64 {
+                                name: "version".into(),
+                                values: vec![2],
+                            },
+                        ])
+                        .build()
+                        .expect("valid insert request"),
+                )
+                .write_condition(
+                    WriteCondition::new()
+                        .field("version")
+                        .op(WriteConditionOp::Gt)
+                        .on_missing(MissingRowPolicy::SkipIfMissing),
+                )
+                .build()
+                .expect("valid upsert request"),
+        )
+        .await
+        .expect("mock upsert succeeds");
+
+    assert_eq!(response.upsert_count(), 1);
+    assert_eq!(server.service.call_count("upsert"), 1);
+    let request = server.service.request_text("upsert");
+    assert!(
+        request.contains("partial_update: true"),
+        "a write condition must imply partial_update: {request}"
+    );
+    server.assert_request_contains("upsert", &["write_condition: Some("]);
+    server.assert_request_contains("upsert", &["field: \"version\""]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn row_based_write_condition_reaches_the_upsert_wire() {
+    let server = MockServer::start().await;
+
+    let response = server
+        .client
+        .upsert(
+            UpsertRequest::builder()
+                .insert(
+                    InsertRequest::builder()
+                        .collection_name("books")
+                        .rows(vec![serde_json::json!({
+                            "id": 1,
+                            "text": "book",
+                            "version": 2,
+                        })])
+                        .build()
+                        .expect("valid insert request"),
+                )
+                .write_condition(
+                    WriteCondition::new()
+                        .field("version")
+                        .op(WriteConditionOp::Gt)
+                        .on_missing(MissingRowPolicy::SkipIfMissing),
+                )
+                .build()
+                .expect("valid upsert request"),
+        )
+        .await
+        .expect("mock upsert succeeds");
+
+    assert_eq!(response.upsert_count(), 1);
+    assert_eq!(server.service.call_count("upsert"), 1);
+    let request = server.service.request_text("upsert");
+    assert!(
+        request.contains("partial_update: true"),
+        "a write condition must imply partial_update: {request}"
+    );
+    server.assert_request_contains("upsert", &["write_condition: Some("]);
+    server.assert_request_contains("upsert", &["field: \"version\""]);
+    server.assert_request_contains("upsert", &["field_name: \"version\""]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn write_condition_wire_covers_gte_error_if_missing_and_payload_requirement() {
+    let server = MockServer::start().await;
+
+    let response = server
+        .client
+        .upsert(
+            UpsertRequest::builder()
+                .insert(
+                    InsertRequest::builder()
+                        .collection_name("books")
+                        .rows(vec![serde_json::json!({
+                            "id": 1,
+                            "text": "book",
+                            "version": 3,
+                        })])
+                        .build()
+                        .expect("valid insert request"),
+                )
+                .write_condition(
+                    WriteCondition::new()
+                        .field("version")
+                        .op(WriteConditionOp::Gte)
+                        .on_missing(MissingRowPolicy::ErrorIfMissing),
+                )
+                .build()
+                .expect("valid upsert request"),
+        )
+        .await
+        .expect("mock upsert succeeds");
+
+    assert_eq!(response.upsert_count(), 1);
+    assert_eq!(server.service.call_count("upsert"), 1);
+    let request = server.service.request_text("upsert");
+    assert!(
+        request.contains("partial_update: true"),
+        "a write condition must imply partial_update: {request}"
+    );
+    assert!(
+        request.contains(
+            "write_condition: Some(WriteCondition { field: \"version\", op: Gte, on_missing: ErrorIfMissing"
+        ),
+        "GTE and ErrorIfMissing must reach the wire: {request}"
+    );
+
+    // A write_condition referencing a version column absent from the payload is
+    // rejected locally, before any RPC is dispatched.
+    let error = server
+        .client
+        .upsert(
+            UpsertRequest::builder()
+                .insert(
+                    InsertRequest::builder()
+                        .collection_name("books")
+                        .rows(vec![serde_json::json!({ "id": 1, "text": "book" })])
+                        .build()
+                        .expect("valid insert request"),
+                )
+                .write_condition(WriteCondition::new().field("version"))
+                .build()
+                .expect("valid upsert request shape"),
+        )
+        .await
+        .expect_err("write_condition version column must be supplied in the payload");
+    assert!(
+        error
+            .to_string()
+            .contains("must be supplied in the upsert payload"),
+        "unexpected upsert error: {error}"
+    );
+    assert_eq!(server.service.call_count("upsert"), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn write_condition_is_schema_validated_before_the_upsert_rpc() {
+    let server = MockServer::start().await;
+    let request = |condition: WriteCondition| {
+        UpsertRequest::builder()
+            .insert(
+                InsertRequest::builder()
+                    .collection_name("books")
+                    .columns(vec![FieldData::Int64 {
+                        name: "id".into(),
+                        values: vec![1],
+                    }])
+                    .build()
+                    .expect("valid insert request"),
+            )
+            .write_condition(condition)
+            .build()
+            .expect("valid upsert request shape")
+    };
+
+    let primary_key = server
+        .client
+        .upsert(request(WriteCondition::new().field("id")))
+        .await
+        .expect_err("a primary-key version column must fail local schema validation");
+    assert!(
+        primary_key
+            .to_string()
+            .contains("must not be a primary, partition, or clustering key"),
+        "unexpected upsert error: {primary_key}"
+    );
+
+    let non_integer = server
+        .client
+        .upsert(request(WriteCondition::new().field("text")))
+        .await
+        .expect_err("a non-integer version column must fail local schema validation");
+    assert!(
+        non_integer
+            .to_string()
+            .contains("must be an Int8/Int16/Int32/Int64 scalar field"),
+        "unexpected upsert error: {non_integer}"
+    );
+
+    assert_eq!(server.service.call_count("upsert"), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_validation_errors_force_refresh_the_shared_schema() {
     let server = MockServer::start().await;
     let invalid = || {

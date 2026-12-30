@@ -66,6 +66,7 @@ impl ClientV2 {
                         false,
                         false,
                         &[],
+                        None,
                     )
                     .await?;
                 let response = self
@@ -116,6 +117,10 @@ impl ClientV2 {
     /// partial updates. Input is schema-validated before dispatch, and successful mutations update
     /// the session timestamp used by later consistency-sensitive reads. Upserts are non-idempotent
     /// and are not replayed after an ambiguous transport failure.
+    ///
+    /// A [`crate::v2::types::WriteCondition`] turns the upsert into a conditional write that compares
+    /// a supplied version column against the stored row; this requires a server that supports
+    /// conditional writes (a current Milvus dev-line server).
     pub async fn upsert(
         &self,
         request: request::dml::UpsertRequest,
@@ -128,6 +133,7 @@ impl ClientV2 {
         let operation = async {
             let partial_update = request.is_partial_update();
             let field_ops = request.field_ops;
+            let write_condition = request.write_condition;
             let request = request.insert;
             let database = self.effective_database(request.database_name.as_deref());
             for attempt in 0..2 {
@@ -140,6 +146,7 @@ impl ClientV2 {
                         true,
                         partial_update,
                         &field_ops,
+                        write_condition.as_ref(),
                     )
                     .await?;
                 let response = self
@@ -177,6 +184,9 @@ impl ClientV2 {
                                     .collect(),
                                 rls_principal: insert.rls_principal,
                                 skip_rls: insert.skip_rls,
+                                write_condition: write_condition
+                                    .clone()
+                                    .map(crate::v2::types::WriteCondition::into_proto),
                                 ..Default::default()
                             })
                         },

@@ -606,6 +606,13 @@ fn mock_schema() -> schema::CollectionSchema {
                 ],
                 ..Default::default()
             },
+            schema::FieldSchema {
+                field_id: 104,
+                name: "version".into(),
+                data_type: schema::DataType::Int64 as i32,
+                nullable: true,
+                ..Default::default()
+            },
         ],
         ..Default::default()
     }
