@@ -30,8 +30,9 @@ use crate::v2::request::validation::{
 };
 pub use crate::v2::types::Ids;
 use crate::v2::types::{
-    encode_sparse_vector, validate_sparse_vector, ConsistencyLevel, FilterTemplateValue, Function,
-    FunctionChain, FunctionScore, MetricType, OrderByField, QueryCursor, SearchAggregation,
+    encode_sparse_vector, validate_grep_field_name, validate_sparse_vector, ConsistencyLevel,
+    FilterTemplateValue, Function, FunctionChain, FunctionChainStage, FunctionScore, MetricType,
+    OrderByField, QueryCursor, SearchAggregation,
 };
 pub use crate::v2::types::{
     EmbeddingList, EmbeddingListValues, HighlightQuery, HighlightType, Highlighter,
@@ -81,6 +82,7 @@ pub struct QueryRequest {
     pub(crate) extra_params: HashMap<String, String>,
     pub(crate) rls_principal: Option<String>,
     pub(crate) skip_rls: bool,
+    pub(crate) function_chains: Vec<FunctionChain>,
 }
 
 impl QueryRequest {
@@ -103,6 +105,7 @@ impl QueryRequest {
             extra_params: Default::default(),
             rls_principal: Default::default(),
             skip_rls: Default::default(),
+            function_chains: Default::default(),
         }
     }
 
@@ -207,6 +210,11 @@ impl QueryRequest {
         self.skip_rls
     }
 
+    /// Returns the function chains.
+    pub fn function_chains(&self) -> &[FunctionChain] {
+        &self.function_chains
+    }
+
     pub(crate) fn into_proto(
         self,
         default_db: &str,
@@ -288,6 +296,11 @@ impl QueryRequest {
             namespace: None,
             rls_principal: self.rls_principal.unwrap_or_default(),
             skip_rls: self.skip_rls,
+            function_chains: self
+                .function_chains
+                .into_iter()
+                .map(FunctionChain::into_proto)
+                .collect(),
             ..Default::default()
         })
     }
@@ -464,6 +477,21 @@ impl QueryRequestBuilder {
         self
     }
 
+    /// Sets the function chains and returns the updated value.
+    ///
+    /// A `QueryScan`-stage chain (such as the grep chain built by `FunctionChain::grep`) filters
+    /// and enriches query candidates before final result truncation.
+    pub fn function_chains(mut self, values: impl IntoIterator<Item = FunctionChain>) -> Self {
+        self.value.function_chains = values.into_iter().collect();
+        self
+    }
+
+    /// Adds a function chain and returns the updated value.
+    pub fn add_function_chain(mut self, value: FunctionChain) -> Self {
+        self.value.function_chains.push(value);
+        self
+    }
+
     /// Validates the configured values and builds the request.
     ///
     /// # Errors
@@ -472,6 +500,397 @@ impl QueryRequestBuilder {
     /// - the configured values fail `validate_query_request` validation
     pub fn build(self) -> Result<QueryRequest> {
         validate_query_request(&self.value)?;
+        Ok(self.value)
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// GrepRequest
+///////////////////////////////////////////////////////////////////////////////
+/// Parameters for the ClientV2 grep operation.
+///
+/// Grep matches a VarChar/Text field against an rg-style pattern by running a
+/// `QueryScan`-stage function chain through ordinary query semantics. The query
+/// result carries an extra column named by `match_field`; each entry is one JSON
+/// object per selected input whose `items` array describes matched lines
+/// (`type` `match`/`context`, `text`, `line_number`, `absolute_offset`,
+/// `starts`, `ends`). `-c`/`-l` arguments produce a count object or an empty
+/// object instead. The exact shape is server-defined and may evolve.
+///
+/// ```
+/// use milvus::v2::request::dql::GrepRequest;
+///
+/// let request = GrepRequest::builder()
+///     .collection_name("books")
+///     .text_field("body")
+///     .args("-i -e 'milvus'")
+///     .limit(20)
+///     .build()?;
+/// assert_eq!(request.collection_name(), "books");
+/// assert_eq!(request.match_field(), "matches");
+/// # Ok::<(), milvus::v2::error::Error>(())
+/// ```
+///
+/// The request exposes only the grep-relevant subset of [`QueryRequest`] fields. Each field is
+/// forwarded explicitly when the request is converted to a query, so a future `QueryRequest` field
+/// is only available through grep after it is added to this type and its conversion.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GrepRequest {
+    pub(crate) database_name: Option<String>,
+    pub(crate) collection_name: String,
+    pub(crate) partition_names: Vec<String>,
+    pub(crate) text_field: String,
+    pub(crate) args: String,
+    pub(crate) filter: String,
+    pub(crate) filter_templates: HashMap<String, FilterTemplateValue>,
+    pub(crate) output_fields: Vec<String>,
+    pub(crate) limit: i64,
+    pub(crate) offset: i64,
+    pub(crate) ignore_growing: bool,
+    pub(crate) timezone: String,
+    pub(crate) extra_params: HashMap<String, String>,
+    pub(crate) consistency_level: Option<ConsistencyLevel>,
+    pub(crate) match_field: String,
+    pub(crate) rls_principal: Option<String>,
+    pub(crate) skip_rls: bool,
+}
+
+impl GrepRequest {
+    fn empty() -> Self {
+        Self {
+            database_name: None,
+            collection_name: String::new(),
+            partition_names: Vec::new(),
+            text_field: String::new(),
+            args: String::new(),
+            filter: String::new(),
+            filter_templates: HashMap::new(),
+            output_fields: Vec::new(),
+            limit: 100,
+            offset: 0,
+            ignore_growing: false,
+            timezone: String::new(),
+            extra_params: HashMap::new(),
+            consistency_level: None,
+            match_field: "matches".into(),
+            rls_principal: None,
+            skip_rls: false,
+        }
+    }
+
+    /// Creates a builder for this request.
+    pub fn builder() -> GrepRequestBuilder {
+        GrepRequestBuilder {
+            value: Self::empty(),
+        }
+    }
+
+    /// Converts this request back into a builder while preserving its current values.
+    pub fn into_builder(self) -> GrepRequestBuilder {
+        GrepRequestBuilder { value: self }
+    }
+
+    /// Returns the database name.
+    pub fn database_name(&self) -> &Option<String> {
+        &self.database_name
+    }
+
+    /// Returns the collection name.
+    pub fn collection_name(&self) -> &str {
+        &self.collection_name
+    }
+
+    /// Returns the partition names.
+    pub fn partition_names(&self) -> &[String] {
+        &self.partition_names
+    }
+
+    /// Returns the text field to match.
+    pub fn text_field(&self) -> &str {
+        &self.text_field
+    }
+
+    /// Returns the raw rg-style arguments.
+    pub fn args(&self) -> &str {
+        &self.args
+    }
+
+    /// Returns the query filter selecting candidate documents.
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// Returns the filter templates.
+    ///
+    /// The returned map mirrors [`QueryRequest::filter_templates`]; see [`FilterTemplateValue`].
+    pub fn filter_templates(&self) -> &HashMap<String, FilterTemplateValue> {
+        &self.filter_templates
+    }
+
+    /// Returns the output fields.
+    pub fn output_fields(&self) -> &[String] {
+        &self.output_fields
+    }
+
+    /// Returns the maximum number of matching documents to return.
+    pub fn limit(&self) -> i64 {
+        self.limit
+    }
+
+    /// Returns the number of matching documents to skip.
+    pub fn offset(&self) -> i64 {
+        self.offset
+    }
+
+    /// Returns whether the request should ignore growing segments.
+    pub fn should_ignore_growing(&self) -> bool {
+        self.ignore_growing
+    }
+
+    /// Returns the timezone used for timestamp fields in the filter expression.
+    pub fn timezone(&self) -> &str {
+        &self.timezone
+    }
+
+    /// Returns the extra query parameters forwarded to the server.
+    ///
+    /// Keys are forwarded as `query_params` on the underlying query RPC without
+    /// validation; the typed setters (`limit`, `offset`, `ignore_growing`,
+    /// `timezone`) take precedence for the same key.
+    pub fn extra_params(&self) -> &HashMap<String, String> {
+        &self.extra_params
+    }
+
+    /// Returns the consistency level.
+    pub fn consistency_level(&self) -> Option<ConsistencyLevel> {
+        self.consistency_level
+    }
+
+    /// Returns the result column for matching-line details.
+    pub fn match_field(&self) -> &str {
+        &self.match_field
+    }
+
+    /// Returns the row-level security principal name.
+    pub fn rls_principal(&self) -> &Option<String> {
+        &self.rls_principal
+    }
+
+    /// Returns whether the request explicitly bypasses row-level security.
+    pub fn should_skip_rls(&self) -> bool {
+        self.skip_rls
+    }
+
+    pub(crate) fn into_query_request(self) -> Result<QueryRequest> {
+        let chain = FunctionChain::new()
+            .name("grep")
+            .stage(FunctionChainStage::QueryScan)
+            .output_columns([self.match_field.clone()])
+            .grep(self.text_field, self.args, self.match_field);
+        let mut builder = QueryRequest::builder()
+            .collection_name(self.collection_name)
+            .filter(self.filter)
+            .filter_templates(self.filter_templates)
+            .output_fields(self.output_fields)
+            .limit(self.limit)
+            .offset(self.offset)
+            .partition_names(self.partition_names)
+            .extra_params(self.extra_params)
+            .function_chains([chain]);
+        if self.ignore_growing {
+            builder = builder.ignore_growing(true);
+        }
+        if !self.timezone.is_empty() {
+            builder = builder.timezone(self.timezone);
+        }
+        if let Some(database_name) = self.database_name {
+            builder = builder.database_name(database_name);
+        }
+        if let Some(consistency_level) = self.consistency_level {
+            builder = builder.consistency_level(consistency_level);
+        }
+        if let Some(rls_principal) = self.rls_principal {
+            builder = builder.rls_principal(rls_principal);
+        }
+        if self.skip_rls {
+            builder = builder.skip_rls(true);
+        }
+        builder.build()
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// GrepRequestBuilder
+///////////////////////////////////////////////////////////////////////////////
+/// Builder for GrepRequest.
+#[derive(Debug, Clone)]
+pub struct GrepRequestBuilder {
+    value: GrepRequest,
+}
+
+impl GrepRequestBuilder {
+    /// Sets the database name and returns the updated value.
+    pub fn database_name(mut self, value: impl Into<String>) -> Self {
+        self.value.database_name = Some(value.into());
+        self
+    }
+
+    /// Sets the collection name and returns the updated value.
+    pub fn collection_name(mut self, value: impl Into<String>) -> Self {
+        self.value.collection_name = value.into();
+        self
+    }
+
+    /// Sets the partition names and returns the updated value.
+    pub fn partition_names(mut self, values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.value.partition_names = values.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the text field to match and returns the updated value.
+    pub fn text_field(mut self, value: impl Into<String>) -> Self {
+        self.value.text_field = value.into();
+        self
+    }
+
+    /// Sets the raw rg-style arguments and returns the updated value.
+    ///
+    /// Forwarded unchanged to the server, which validates the supported flags and
+    /// patterns, for example `-i -e 'milvus'`. Must not be empty after trimming:
+    /// grep requires at least one `-e`/`--regexp` pattern (mirrors pymilvus, which
+    /// takes `args` as a required positional argument).
+    pub fn args(mut self, value: impl Into<String>) -> Self {
+        self.value.args = value.into();
+        self
+    }
+
+    /// Sets the query filter selecting candidate documents and returns the updated value.
+    pub fn filter(mut self, value: impl Into<String>) -> Self {
+        self.value.filter = value.into();
+        self
+    }
+
+    /// Sets the filter templates and returns the updated value.
+    ///
+    /// The accepted value types mirror [`QueryRequest::filter_templates`]; see
+    /// [`FilterTemplateValue`] for the enum variants and the provided `From`
+    /// conversions (e.g. `FilterTemplateValue::Int64Array(vec![1, 2, 3])` or
+    /// `vec![1i64, 2, 3].into()`).
+    pub fn filter_templates(mut self, value: HashMap<String, FilterTemplateValue>) -> Self {
+        self.value.filter_templates = value;
+        self
+    }
+
+    /// Adds a filter template entry and returns the updated value.
+    ///
+    /// See [`Self::filter_templates`] for the accepted value types, including
+    /// `FilterTemplateValue::Bytes` client-built membership-filter blobs.
+    pub fn add_filter_template(
+        mut self,
+        key: impl Into<String>,
+        value: FilterTemplateValue,
+    ) -> Self {
+        self.value.filter_templates.insert(key.into(), value);
+        self
+    }
+
+    /// Sets the output fields and returns the updated value.
+    pub fn output_fields(mut self, values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.value.output_fields = values.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the maximum number of matching documents to return and returns the updated value.
+    pub fn limit(mut self, value: i64) -> Self {
+        self.value.limit = value;
+        self
+    }
+
+    /// Sets the number of matching documents to skip and returns the updated value.
+    pub fn offset(mut self, value: i64) -> Self {
+        self.value.offset = value;
+        self
+    }
+
+    /// Sets whether growing segments should be ignored and returns the updated value.
+    pub fn ignore_growing(mut self, value: bool) -> Self {
+        self.value.ignore_growing = value;
+        self
+    }
+
+    /// Sets the timezone used for timestamp fields in the filter expression and returns the updated value.
+    pub fn timezone(mut self, value: impl Into<String>) -> Self {
+        self.value.timezone = value.into();
+        self
+    }
+
+    /// Sets the extra query parameters forwarded to the server and returns the updated value.
+    ///
+    /// Keys are forwarded as `query_params` on the underlying query RPC without
+    /// validation; the typed setters (`limit`, `offset`, `ignore_growing`,
+    /// `timezone`) take precedence for the same key.
+    pub fn extra_params(mut self, value: HashMap<String, String>) -> Self {
+        self.value.extra_params = value;
+        self
+    }
+
+    /// Adds one extra query parameter and returns the updated value.
+    ///
+    /// See [`Self::extra_params`] for the passthrough and precedence semantics.
+    pub fn add_extra_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.value.extra_params.insert(key.into(), value.into());
+        self
+    }
+
+    /// Sets the consistency level and returns the updated value.
+    pub fn consistency_level(mut self, value: ConsistencyLevel) -> Self {
+        self.value.consistency_level = Some(value);
+        self
+    }
+
+    /// Sets the result column for matching-line details and returns the updated value.
+    ///
+    /// Must not collide with a collection or system field, and must not be listed in
+    /// [`Self::output_fields`]: the grep output column is appended to the query result under
+    /// this name, so a same-named output field would make `QueryResult.get_output_field(name)`
+    /// ambiguous. Defaults to `matches`.
+    pub fn match_field(mut self, value: impl Into<String>) -> Self {
+        self.value.match_field = value.into();
+        self
+    }
+
+    /// Sets the row-level security principal name and returns the updated value.
+    pub fn rls_principal(mut self, value: impl Into<String>) -> Self {
+        self.value.rls_principal = Some(value.into());
+        self
+    }
+
+    /// Sets whether the request explicitly bypasses row-level security and returns the updated
+    /// value.
+    pub fn skip_rls(mut self, value: bool) -> Self {
+        self.value.skip_rls = value;
+        self
+    }
+
+    /// Validates the configured values and builds the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::v2::error::Error::Validation`] when:
+    /// - `collection_name` must not be empty
+    /// - `text_field` must not be empty after trimming, must not contain surrounding
+    ///   whitespace, and must not start with the reserved `$` prefix
+    /// - `match_field` must not be empty after trimming, must not contain surrounding
+    ///   whitespace, must not start with the reserved `$` prefix, must not use the
+    ///   reserved `_original_idx` name, and must not equal `text_field`
+    /// - `args` must not be empty after trimming (grep requires at least one
+    ///   `-e`/`--regexp` pattern)
+    /// - `partition_names` must be non-empty strings
+    /// - `limit` must be -1 or greater than zero
+    /// - `offset` must not be negative
+    pub fn build(self) -> Result<GrepRequest> {
+        validate_grep_request(&self.value)?;
         Ok(self.value)
     }
 }
@@ -2320,6 +2739,17 @@ impl HybridSearchRequestBuilder {
         for chain in &self.value.function_chains {
             chain.validate()?;
         }
+        if self
+            .value
+            .function_chains
+            .iter()
+            .any(|chain| chain.get_stage() == FunctionChainStage::QueryScan)
+        {
+            return Err(Error::validation(
+                "function_chains".into(),
+                "search function chains do not support a QueryScan stage".into(),
+            ));
+        }
         Ok(self.value)
     }
 }
@@ -2623,6 +3053,40 @@ fn validate_query_request(value: &QueryRequest) -> Result<()> {
     validate_query_request_limit(value, false)
 }
 
+fn validate_grep_request(value: &GrepRequest) -> Result<()> {
+    required("collection_name", &value.collection_name)?;
+    validate_grep_field_name("text_field", &value.text_field)?;
+    validate_grep_field_name("match_field", &value.match_field)?;
+    if value.args.trim().is_empty() {
+        return Err(Error::validation(
+            "args".into(),
+            "must not be empty after trimming (grep requires at least one -e/--regexp pattern)"
+                .into(),
+        ));
+    }
+    if value.match_field == "_original_idx" {
+        return Err(Error::validation(
+            "match_field".into(),
+            "must not use the reserved _original_idx name".into(),
+        ));
+    }
+    if value.match_field == value.text_field {
+        return Err(Error::validation(
+            "match_field".into(),
+            "must not overwrite the grep input field (the server rejects this)".into(),
+        ));
+    }
+    non_empty_strings("partition_names", &value.partition_names)?;
+    if value.limit < -1 || value.limit == 0 {
+        return Err(Error::validation(
+            "limit".into(),
+            "must be -1 or greater than zero".into(),
+        ));
+    }
+    non_negative_i64("offset", value.offset)?;
+    Ok(())
+}
+
 fn validate_query_iterator_query(value: &QueryRequest) -> Result<()> {
     if !value.ids.is_empty() {
         return Err(Error::validation(
@@ -2640,6 +3104,12 @@ fn validate_query_iterator_query(value: &QueryRequest) -> Result<()> {
         return Err(Error::validation(
             "group_by_fields".into(),
             "query iterator does not support GROUP BY".into(),
+        ));
+    }
+    if !value.function_chains.is_empty() {
+        return Err(Error::validation(
+            "function_chains".into(),
+            "query iterator does not support function chains".into(),
         ));
     }
     validate_query_request_limit(value, true)
@@ -2676,6 +3146,39 @@ fn validate_query_request_limit(value: &QueryRequest, allow_zero_limit: bool) ->
     if let Some(offset) = value.offset {
         non_negative_i64("offset", offset)?;
     }
+    if !value.function_chains.is_empty()
+        && (!value.order_by_fields.is_empty() || !value.group_by_fields.is_empty())
+    {
+        return Err(Error::validation(
+            "function_chains".into(),
+            "function chains cannot be combined with ORDER BY or GROUP BY".into(),
+        ));
+    }
+    if value
+        .function_chains
+        .iter()
+        .any(|chain| chain.get_stage() != FunctionChainStage::QueryScan)
+    {
+        return Err(Error::validation(
+            "function_chains".into(),
+            "query function chains require a QueryScan stage".into(),
+        ));
+    }
+    if value
+        .function_chains
+        .iter()
+        .filter(|chain| chain.get_stage() == FunctionChainStage::QueryScan)
+        .count()
+        > 1
+    {
+        return Err(Error::validation(
+            "function_chains".into(),
+            "at most one QueryScan-stage function chain is allowed".into(),
+        ));
+    }
+    for chain in &value.function_chains {
+        chain.validate()?;
+    }
     Ok(())
 }
 
@@ -2703,6 +3206,16 @@ fn validate_search_request(value: &SearchRequest) -> Result<()> {
     }
     for chain in &value.function_chains {
         chain.validate()?;
+    }
+    if value
+        .function_chains
+        .iter()
+        .any(|chain| chain.get_stage() == FunctionChainStage::QueryScan)
+    {
+        return Err(Error::validation(
+            "function_chains".into(),
+            "search function chains do not support a QueryScan stage".into(),
+        ));
     }
     if let Some(aggregation) = &value.search_aggregation {
         aggregation.validate()?;
@@ -2935,9 +3448,9 @@ mod search_request_tests {
     };
     use crate::proto::{common, milvus};
     use crate::v2::types::{
-        col, fn_, AggDirection, BoostRerank, DecayRerank, FunctionChain, FunctionChainStage,
-        FunctionScore, HighlightType, Ids, MetricOp, MetricSpec, MetricType, ModelRerank,
-        OrderSpec, SearchAggregation, SparseVector, WeightedRerank,
+        col, fn_, AggDirection, BoostRerank, DecayRerank, FunctionChain, FunctionChainOp,
+        FunctionChainStage, FunctionScore, HighlightType, Ids, MetricOp, MetricSpec, MetricType,
+        ModelRerank, OrderSpec, SearchAggregation, SparseVector, WeightedRerank,
     };
     use prost::Message;
     use serde_json::json;
@@ -3308,6 +3821,36 @@ mod search_request_tests {
     }
 
     #[test]
+    fn search_rejects_query_scan_stage_function_chain() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .add_op(
+                FunctionChainOp::new()
+                    .op("grep")
+                    .inputs(["body"])
+                    .outputs(["matches"])
+                    .add_param("arguments", "-i"),
+            )
+            .output_columns(["matches"]);
+        let result = SearchRequest::builder()
+            .collection_name("books")
+            .vector_field("embedding")
+            .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+            .function_chains([chain])
+            .build();
+
+        assert!(matches!(
+            result,
+            Err(crate::v2::error::Error::Validation(error))
+                if error.parameter() == "function_chains"
+                    && error
+                        .to_string()
+                        .contains("do not support a QueryScan stage")
+        ));
+    }
+
+    #[test]
     fn search_rejects_aggregation_combined_with_group_by_field() {
         let aggregation = SearchAggregation::new()
             .fields(["category"])
@@ -3644,7 +4187,7 @@ mod query_request_tests {
         QueryRequest, SearchRequest, SearchVectors, SubSearchRequest,
     };
     use crate::proto::schema::{template_array_value, template_value};
-    use crate::v2::types::AggDirection;
+    use crate::v2::types::{AggDirection, FunctionChain, FunctionChainStage};
     use std::collections::HashMap;
 
     #[test]
@@ -3723,6 +4266,62 @@ mod query_request_tests {
             .build()
             .expect_err("query iterator must reject ORDER BY");
         assert!(error.to_string().contains("ORDER BY"));
+    }
+
+    #[test]
+    fn query_rejects_function_chains_combined_with_order_by_or_group_by() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches")
+            .output_columns(["matches"]);
+        let error = QueryRequest::builder()
+            .collection_name("books")
+            .order_by_fields([OrderByField::new().field_name("price")])
+            .function_chains([chain.clone()])
+            .build()
+            .expect_err("query must reject function chains with ORDER BY");
+        assert!(error.to_string().contains("function chains"));
+
+        let error = QueryRequest::builder()
+            .collection_name("books")
+            .group_by_fields(["category"])
+            .function_chains([chain])
+            .build()
+            .expect_err("query must reject function chains with GROUP BY");
+        assert!(error.to_string().contains("function chains"));
+    }
+
+    #[test]
+    fn query_rejects_multiple_query_scan_function_chains() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches");
+        let error = QueryRequest::builder()
+            .collection_name("books")
+            .function_chains([chain.clone(), chain])
+            .build()
+            .expect_err("query must reject multiple QueryScan-stage chains");
+        assert!(error.to_string().contains("at most one QueryScan"));
+    }
+
+    #[test]
+    fn query_iterator_rejects_function_chains() {
+        let query = QueryRequest::builder()
+            .collection_name("books")
+            .function_chains([FunctionChain::new()
+                .stage(FunctionChainStage::QueryScan)
+                .name("grep")
+                .grep("body", "-e 'timeout'", "matches")
+                .output_columns(["matches"])])
+            .build()
+            .expect("valid request");
+        let error = QueryIteratorRequest::builder()
+            .query(query)
+            .build()
+            .expect_err("query iterator must reject function chains");
+        assert!(error.to_string().contains("function chains"));
     }
 
     #[test]
@@ -3888,7 +4487,9 @@ mod query_request_tests {
 #[cfg(test)]
 mod builder_value_tests {
     use super::*;
-    use crate::v2::types::{AggDirection, FunctionChain, FunctionChainStage, RRFRerank};
+    use crate::v2::types::{
+        AggDirection, FunctionChain, FunctionChainOp, FunctionChainStage, RRFRerank,
+    };
 
     #[test]
     fn query_request_default_values() {
@@ -4464,6 +5065,263 @@ mod builder_value_tests {
     }
 
     #[test]
+    fn query_request_carries_function_chains() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'milvus'", "matches")
+            .output_columns(["matches"]);
+        let value = QueryRequest::builder()
+            .collection_name("books")
+            .filter("id > 0")
+            .function_chains([chain.clone()])
+            .build()
+            .expect("valid request");
+        assert_eq!(value.function_chains(), &[chain]);
+        let proto = value.into_proto("default", None, 0).expect("encode query");
+        assert_eq!(proto.function_chains.len(), 1);
+        assert_eq!(proto.function_chains[0].ops.len(), 1);
+        assert_eq!(proto.function_chains[0].ops[0].op, "grep");
+    }
+
+    #[test]
+    fn query_request_rejects_invalid_function_chains() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::L2Rerank)
+            .name("grep")
+            .grep("body", "-e 'milvus'", "matches");
+        let error = QueryRequest::builder()
+            .collection_name("books")
+            .function_chains([chain])
+            .build()
+            .expect_err("query function chains must use a QueryScan stage");
+        assert!(error.to_string().contains("QueryScan"));
+    }
+
+    #[test]
+    fn query_request_accepts_a_single_query_scan_function_chain() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'milvus'", "matches")
+            .output_columns(["matches"]);
+        let value = QueryRequest::builder()
+            .collection_name("books")
+            .function_chains([chain])
+            .build()
+            .expect("a single QueryScan grep chain is valid");
+        assert_eq!(value.function_chains().len(), 1);
+    }
+
+    #[test]
+    fn grep_request_default_values() {
+        let value = GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .build()
+            .expect("valid request");
+        assert_eq!(value.collection_name(), "books");
+        assert_eq!(value.limit(), 100);
+        assert_eq!(value.offset(), 0);
+        assert_eq!(value.match_field(), "matches");
+        assert!(value.database_name().is_none());
+        assert!(value.partition_names().is_empty());
+    }
+
+    #[test]
+    fn grep_request_populated_values() {
+        let value = GrepRequest::builder()
+            .database_name("docs")
+            .collection_name("books")
+            .partition_names(["east"])
+            .text_field("body")
+            .args("-i -e 'milvus'")
+            .filter("id > 0")
+            .output_fields(["id", "title"])
+            .limit(50)
+            .offset(10)
+            .match_field("hits")
+            .build()
+            .expect("valid request");
+        assert_eq!(value.database_name().as_deref(), Some("docs"));
+        assert_eq!(value.text_field(), "body");
+        assert_eq!(value.args(), "-i -e 'milvus'");
+        assert_eq!(value.filter(), "id > 0");
+        assert_eq!(value.limit(), 50);
+        assert_eq!(value.offset(), 10);
+        assert_eq!(value.match_field(), "hits");
+        let query = value.into_query_request().expect("convert to query");
+        assert_eq!(query.function_chains().len(), 1);
+        let chain = &query.function_chains()[0];
+        assert_eq!(chain.get_name(), "grep");
+        assert_eq!(chain.get_stage(), FunctionChainStage::QueryScan);
+        assert_eq!(chain.get_output_columns(), ["hits"]);
+    }
+
+    #[test]
+    fn grep_request_forwards_filter_templates_to_the_query() {
+        let value = GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-e 'milvus'")
+            .filter("repo == {repo}")
+            .add_filter_template("repo", FilterTemplateValue::String("rust".into()))
+            .build()
+            .expect("valid request");
+        assert_eq!(
+            value.filter_templates().get("repo"),
+            Some(&FilterTemplateValue::String("rust".into()))
+        );
+        let query = value.into_query_request().expect("convert to query");
+        assert_eq!(
+            query.filter_templates().get("repo"),
+            Some(&FilterTemplateValue::String("rust".into()))
+        );
+    }
+
+    #[test]
+    fn grep_request_forwards_ignore_growing_timezone_and_extra_params() {
+        let value = GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-e 'milvus'")
+            .ignore_growing(true)
+            .timezone("UTC")
+            .add_extra_param("key-value", "value-value")
+            .build()
+            .expect("valid request");
+        assert!(value.should_ignore_growing());
+        assert_eq!(value.timezone(), "UTC");
+        assert_eq!(
+            value.extra_params().get("key-value").map(String::as_str),
+            Some("value-value")
+        );
+        let query = value.into_query_request().expect("convert to query");
+        assert!(query.should_ignore_growing());
+        assert_eq!(query.timezone(), "UTC");
+        assert_eq!(
+            query.extra_params().get("key-value").map(String::as_str),
+            Some("value-value")
+        );
+    }
+
+    #[test]
+    fn grep_request_rejects_empty_required_fields() {
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("")
+            .args("-i")
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("")
+            .text_field("body")
+            .args("-i")
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("")
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("  ")
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .match_field("")
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .limit(0)
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .offset(-1)
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn grep_request_rejects_reserved_match_field_name() {
+        let error = GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .match_field("_original_idx")
+            .build()
+            .expect_err("the reserved _original_idx match field must be rejected");
+        assert!(error.to_string().contains("_original_idx"));
+    }
+
+    #[test]
+    fn grep_request_rejects_invalid_text_and_match_fields() {
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("   ")
+            .args("-i")
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .match_field("  ")
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field(" body ")
+            .args("-i")
+            .build()
+            .is_err());
+        assert!(GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .match_field("$score")
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn grep_request_rejects_match_field_overwriting_the_text_field() {
+        let error = GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .match_field("body")
+            .build()
+            .expect_err("match_field must not overwrite the grep input field");
+        assert!(error.to_string().contains("match_field"));
+    }
+
+    #[test]
+    fn grep_request_accepts_negative_one_limit() {
+        let value = GrepRequest::builder()
+            .collection_name("books")
+            .text_field("body")
+            .args("-i")
+            .limit(-1)
+            .build()
+            .expect("grep limit -1 means no limit");
+        assert_eq!(value.limit(), -1);
+    }
+
+    #[test]
     fn search_request_carries_rls_principal_and_skip_rls() {
         let value = SearchRequest::builder()
             .collection_name("books")
@@ -4746,6 +5604,41 @@ mod builder_value_tests {
             .expect("hybrid search without rerank or function chains relies on the server default");
         assert!(request.rerank().is_none());
         assert!(request.function_chains().is_empty());
+    }
+
+    #[test]
+    fn hybrid_search_rejects_query_scan_stage_function_chain() {
+        let sub_request = SubSearchRequest::builder()
+            .vector_field("embedding")
+            .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+            .limit(3)
+            .build()
+            .expect("valid sub-request");
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .add_op(
+                FunctionChainOp::new()
+                    .op("grep")
+                    .inputs(["body"])
+                    .outputs(["matches"])
+                    .add_param("arguments", "-i"),
+            )
+            .output_columns(["matches"]);
+        let result = HybridSearchRequest::builder()
+            .collection_name("books")
+            .sub_requests(vec![sub_request])
+            .add_function_chain(chain)
+            .build();
+
+        assert!(matches!(
+            result,
+            Err(crate::v2::error::Error::Validation(error))
+                if error.parameter() == "function_chains"
+                    && error
+                        .to_string()
+                        .contains("do not support a QueryScan stage")
+        ));
     }
 
     #[test]

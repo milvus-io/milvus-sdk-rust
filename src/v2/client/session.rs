@@ -19,8 +19,8 @@
 use super::{ClientV2, QueryIterator, SearchIterator};
 use crate::v2::error::{Error, Result};
 use crate::v2::request::dql::{
-    ExecuteDqlRequest, GetRequest, HybridSearchRequest, QueryIteratorRequest, QueryRequest,
-    SearchIteratorRequest, SearchRequest,
+    ExecuteDqlRequest, GetRequest, GrepRequest, HybridSearchRequest, QueryIteratorRequest,
+    QueryRequest, SearchIteratorRequest, SearchRequest,
 };
 use crate::v2::response::dql::{ExecuteDqlResponse, GetResponse, QueryResponse, SearchResponse};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +81,14 @@ impl MilvusClientV2Session {
         self.ensure_open()?;
         self.client
             .query_with_cluster(request, &self.cluster_id)
+            .await
+    }
+
+    /// Runs a grep (QueryScan function chain) query in the target cluster.
+    pub async fn grep(&self, request: GrepRequest) -> Result<QueryResponse> {
+        self.ensure_open()?;
+        self.client
+            .grep_with_cluster(request, &self.cluster_id)
             .await
     }
 
