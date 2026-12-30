@@ -23,7 +23,10 @@ use crate::v2::types::{ConsistencyLevel, FieldData, FilterTemplateValue, Ids};
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub use crate::v2::types::{EntityRow, FieldPartialUpdateOp, FieldPartialUpdateOpType};
+pub use crate::v2::types::{
+    EntityRow, FieldPartialUpdateOp, FieldPartialUpdateOpType, MissingRowPolicy, WriteCondition,
+    WriteConditionOp,
+};
 
 ///////////////////////////////////////////////////////////////////////////////
 // InsertRequest
@@ -270,6 +273,7 @@ pub struct UpsertRequest {
     pub(crate) insert: InsertRequest,
     pub(crate) partial_update: bool,
     pub(crate) field_ops: Vec<FieldPartialUpdateOp>,
+    pub(crate) write_condition: Option<WriteCondition>,
 }
 
 impl UpsertRequest {
@@ -278,6 +282,7 @@ impl UpsertRequest {
             insert: InsertRequest::empty(),
             partial_update: Default::default(),
             field_ops: Default::default(),
+            write_condition: Default::default(),
         }
     }
 
@@ -311,6 +316,7 @@ impl UpsertRequest {
     /// Returns whether partial update.
     pub fn is_partial_update(&self) -> bool {
         self.partial_update
+            || self.write_condition.is_some()
             || self
                 .field_ops
                 .iter()
@@ -320,6 +326,11 @@ impl UpsertRequest {
     /// Returns the field ops.
     pub fn field_ops(&self) -> &[FieldPartialUpdateOp] {
         &self.field_ops
+    }
+
+    /// Returns the conditional write condition.
+    pub fn write_condition(&self) -> &Option<WriteCondition> {
+        &self.write_condition
     }
 }
 
@@ -373,6 +384,16 @@ impl UpsertRequestBuilder {
         self
     }
 
+    /// Sets the conditional write condition and returns the updated value.
+    ///
+    /// A write condition implies partial-update semantics and restricts the
+    /// upsert to rows whose supplied version column passes the comparison.
+    /// See [`WriteCondition`] for the accepted version-column constraints.
+    pub fn write_condition(mut self, value: WriteCondition) -> Self {
+        self.value.write_condition = Some(value);
+        self
+    }
+
     /// Validates the configured values and builds the request.
     ///
     /// # Errors
@@ -380,6 +401,8 @@ impl UpsertRequestBuilder {
     /// Returns [`crate::v2::error::Error::Validation`] when:
     /// - `collection_name` must not be empty
     /// - `field_ops.field_name` must not be empty
+    /// - `write_condition.field` must not be empty
+    /// - `write_condition` is incompatible with non-REPLACE `field_ops`
     /// - `data`: columns and rows cannot both be provided
     ///
     /// Empty data is allowed: the client short-circuits an empty upsert into an
@@ -398,6 +421,24 @@ impl UpsertRequestBuilder {
                         operation.get_field_name()
                     ),
                 ));
+            }
+        }
+        if let Some(condition) = &self.value.write_condition {
+            required("write_condition.field", condition.get_field())?;
+            for operation in &self.value.field_ops {
+                let version_field = operation.get_field_name() == condition.get_field();
+                let gte = condition.get_op() == WriteConditionOp::Gte;
+                if operation.get_op_type() != FieldPartialUpdateOpType::Replace
+                    && (version_field || gte)
+                {
+                    return Err(Error::validation(
+                        "write_condition".into(),
+                        format!(
+                            "write_condition is incompatible with field_ops on {}",
+                            operation.get_field_name()
+                        ),
+                    ));
+                }
             }
         }
         if !self.value.insert.columns.is_empty() && !self.value.insert.rows.is_empty() {
@@ -1231,6 +1272,96 @@ mod builder_value_tests {
             .expect("valid upsert request");
         assert!(value.should_skip_rls());
         assert!(value.rls_principal().is_none());
+    }
+
+    #[test]
+    fn upsert_request_carries_write_condition() {
+        let insert = InsertRequest::builder()
+            .collection_name("books")
+            .rows(vec![EntityRow::new()])
+            .build()
+            .expect("valid insert request");
+        let condition = WriteCondition::new()
+            .field("version")
+            .op(WriteConditionOp::Gte);
+        let value = UpsertRequest::builder()
+            .insert(insert)
+            .write_condition(condition.clone())
+            .build()
+            .expect("valid upsert request");
+        assert_eq!(value.write_condition(), &Some(condition));
+        assert!(value.is_partial_update());
+    }
+
+    #[test]
+    fn upsert_write_condition_requires_a_field() {
+        let insert = InsertRequest::builder()
+            .collection_name("books")
+            .rows(vec![EntityRow::new()])
+            .build()
+            .expect("valid insert request");
+        assert!(UpsertRequest::builder()
+            .insert(insert)
+            .write_condition(WriteCondition::new())
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn upsert_write_condition_rejects_non_replace_field_ops_on_version_field() {
+        let insert = InsertRequest::builder()
+            .collection_name("books")
+            .rows(vec![EntityRow::new()])
+            .build()
+            .expect("valid insert request");
+        let op = FieldPartialUpdateOp::new()
+            .field_name("version")
+            .op_type(FieldPartialUpdateOpType::ArrayAppend);
+        assert!(UpsertRequest::builder()
+            .insert(insert)
+            .write_condition(WriteCondition::new().field("version"))
+            .field_ops(vec![op])
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn upsert_gte_write_condition_rejects_non_replace_field_ops_on_any_field() {
+        let insert = InsertRequest::builder()
+            .collection_name("books")
+            .rows(vec![EntityRow::new()])
+            .build()
+            .expect("valid insert request");
+        let op = FieldPartialUpdateOp::new()
+            .field_name("tags")
+            .op_type(FieldPartialUpdateOpType::ArrayAppend);
+        assert!(UpsertRequest::builder()
+            .insert(insert)
+            .write_condition(
+                WriteCondition::new()
+                    .field("version")
+                    .op(WriteConditionOp::Gte),
+            )
+            .field_ops(vec![op])
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn upsert_gt_write_condition_allows_replace_field_ops() {
+        let insert = InsertRequest::builder()
+            .collection_name("books")
+            .rows(vec![EntityRow::new()])
+            .build()
+            .expect("valid insert request");
+        let op = FieldPartialUpdateOp::new().field_name("tags");
+        let value = UpsertRequest::builder()
+            .insert(insert)
+            .write_condition(WriteCondition::new().field("version"))
+            .field_ops(vec![op])
+            .build()
+            .expect("REPLACE ops are compatible with a GT write condition");
+        assert!(value.is_partial_update());
     }
 
     #[test]

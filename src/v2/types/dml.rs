@@ -16,7 +16,7 @@
 
 //! Reusable value types for V2 data-manipulation operations.
 
-use crate::proto::schema;
+use crate::proto::{milvus, schema};
 
 ///////////////////////////////////////////////////////////////////////////////
 // FieldPartialUpdateOpType
@@ -136,12 +136,163 @@ impl FieldPartialUpdateOp {
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// WriteConditionOp
+///////////////////////////////////////////////////////////////////////////////
+/// Version comparison operator for a conditional upsert [`WriteCondition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WriteConditionOp {
+    /// The incoming version must be strictly greater than the stored version.
+    Gt,
+    /// The incoming version must be greater than or equal to the stored version.
+    ///
+    /// GTE permits only REPLACE operations on every field.
+    Gte,
+}
+
+impl WriteConditionOp {
+    pub(crate) fn into_proto(self) -> milvus::write_condition::Op {
+        match self {
+            Self::Gt => milvus::write_condition::Op::Gt,
+            Self::Gte => milvus::write_condition::Op::Gte,
+        }
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// MissingRowPolicy
+///////////////////////////////////////////////////////////////////////////////
+/// Row policy applied when a conditional upsert finds no stored row for a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MissingRowPolicy {
+    /// Insert the missing row using the existing insertion rules.
+    InsertIfMissing,
+    /// Skip the missing row so it is neither inserted nor reported.
+    SkipIfMissing,
+    /// Reject missing rows during preparation so the write fails.
+    ErrorIfMissing,
+}
+
+impl MissingRowPolicy {
+    pub(crate) fn into_proto(self) -> milvus::write_condition::MissingRowPolicy {
+        match self {
+            Self::InsertIfMissing => milvus::write_condition::MissingRowPolicy::InsertIfMissing,
+            Self::SkipIfMissing => milvus::write_condition::MissingRowPolicy::SkipIfMissing,
+            Self::ErrorIfMissing => milvus::write_condition::MissingRowPolicy::ErrorIfMissing,
+        }
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// WriteCondition
+///////////////////////////////////////////////////////////////////////////////
+/// Optional row-level version comparison carried by an upsert.
+///
+/// When set, the upsert becomes a conditional write that compares the supplied
+/// version column against the stored row. The version column must be an ordinary
+/// Int8/Int16/Int32/Int64 scalar column supplied in the request; it must not be
+/// a primary key, partition key, clustering key, dynamic field, or struct
+/// subfield. A conditional upsert implies partial-update semantics, and only
+/// rows that pass the comparison appear in the returned IDs and succeeded
+/// indices.
+///
+/// Requires a Milvus server that supports conditional writes (a current Milvus
+/// dev-line server); on older servers the request is rejected with a server-side
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WriteCondition {
+    pub(crate) field: String,
+    pub(crate) op: WriteConditionOp,
+    pub(crate) on_missing: MissingRowPolicy,
+}
+
+impl WriteCondition {
+    /// Creates a value initialized with its SDK defaults.
+    ///
+    /// Defaults to the `Gt` comparison operator and the `InsertIfMissing` missing-row policy;
+    /// set [`Self::op`] explicitly (for example `Gte`) when the intended comparison is not
+    /// strict greater-than.
+    pub fn new() -> Self {
+        Self {
+            field: String::new(),
+            op: WriteConditionOp::Gt,
+            on_missing: MissingRowPolicy::InsertIfMissing,
+        }
+    }
+
+    /// Sets the version field and returns the updated value.
+    pub fn field(mut self, value: impl Into<String>) -> Self {
+        self.field = value.into();
+        self
+    }
+
+    /// Sets the version field and returns this value for further mutation.
+    pub fn set_field(&mut self, value: impl Into<String>) -> &mut Self {
+        self.field = value.into();
+        self
+    }
+
+    /// Returns the configured version field.
+    pub fn get_field(&self) -> &str {
+        &self.field
+    }
+
+    /// Sets the comparison operator and returns the updated value.
+    pub fn op(mut self, value: WriteConditionOp) -> Self {
+        self.op = value;
+        self
+    }
+
+    /// Sets the comparison operator and returns this value for further mutation.
+    pub fn set_op(&mut self, value: WriteConditionOp) -> &mut Self {
+        self.op = value;
+        self
+    }
+
+    /// Returns the configured comparison operator.
+    pub fn get_op(&self) -> WriteConditionOp {
+        self.op
+    }
+
+    /// Sets the missing-row policy and returns the updated value.
+    pub fn on_missing(mut self, value: MissingRowPolicy) -> Self {
+        self.on_missing = value;
+        self
+    }
+
+    /// Sets the missing-row policy and returns this value for further mutation.
+    pub fn set_on_missing(&mut self, value: MissingRowPolicy) -> &mut Self {
+        self.on_missing = value;
+        self
+    }
+
+    /// Returns the configured missing-row policy.
+    pub fn get_on_missing(&self) -> MissingRowPolicy {
+        self.on_missing
+    }
+
+    pub(crate) fn into_proto(self) -> milvus::WriteCondition {
+        milvus::WriteCondition {
+            field: self.field,
+            op: self.op.into_proto() as i32,
+            on_missing: self.on_missing.into_proto() as i32,
+        }
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // Test Cases
 ///////////////////////////////////////////////////////////////////////////////
 
 #[cfg(test)]
 mod tests {
-    use super::{FieldPartialUpdateOp, FieldPartialUpdateOpType};
+    use super::{
+        FieldPartialUpdateOp, FieldPartialUpdateOpType, MissingRowPolicy, WriteCondition,
+        WriteConditionOp,
+    };
+    use crate::proto::milvus;
     use crate::proto::schema;
 
     #[test]
@@ -197,5 +348,61 @@ mod tests {
             schema::field_partial_update_op::OpType::PathReplace as i32
         );
         assert_eq!(proto.path, "[1]");
+    }
+
+    #[test]
+    fn write_condition_defaults_and_setters() {
+        let mut condition = WriteCondition::new();
+        assert!(condition.get_field().is_empty());
+        assert_eq!(condition.get_op(), WriteConditionOp::Gt);
+        assert_eq!(
+            condition.get_on_missing(),
+            MissingRowPolicy::InsertIfMissing
+        );
+
+        condition
+            .set_field("version")
+            .set_op(WriteConditionOp::Gte)
+            .set_on_missing(MissingRowPolicy::SkipIfMissing);
+        assert_eq!(condition.get_field(), "version");
+        assert_eq!(condition.get_op(), WriteConditionOp::Gte);
+        assert_eq!(condition.get_on_missing(), MissingRowPolicy::SkipIfMissing);
+    }
+
+    #[test]
+    fn write_condition_supports_fluent_construction() {
+        let condition = WriteCondition::new()
+            .field("version")
+            .op(WriteConditionOp::Gt)
+            .on_missing(MissingRowPolicy::ErrorIfMissing);
+
+        assert_eq!(condition.get_field(), "version");
+        assert_eq!(condition.get_op(), WriteConditionOp::Gt);
+        assert_eq!(condition.get_on_missing(), MissingRowPolicy::ErrorIfMissing);
+    }
+
+    #[test]
+    fn write_condition_encodes_proto() {
+        let proto = WriteCondition::new()
+            .field("version")
+            .op(WriteConditionOp::Gte)
+            .on_missing(MissingRowPolicy::SkipIfMissing)
+            .into_proto();
+        assert_eq!(proto.field, "version");
+        assert_eq!(proto.op, milvus::write_condition::Op::Gte as i32);
+        assert_eq!(
+            proto.on_missing,
+            milvus::write_condition::MissingRowPolicy::SkipIfMissing as i32
+        );
+
+        let gt = WriteCondition::new()
+            .field("version")
+            .op(WriteConditionOp::Gt)
+            .into_proto();
+        assert_eq!(gt.op, milvus::write_condition::Op::Gt as i32);
+        assert_eq!(
+            gt.on_missing,
+            milvus::write_condition::MissingRowPolicy::InsertIfMissing as i32
+        );
     }
 }
