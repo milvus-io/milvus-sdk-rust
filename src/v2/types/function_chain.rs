@@ -14,7 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Function-chain types for search-time reranking and post-processing.
+//! Function-chain types for search-time reranking, query-time post-processing, and
+//! `QueryScan`-stage operations such as grep.
 //!
 //! Function chains compose ordered [`FunctionChainOp`] operations (for example `map`, `sort`,
 //! `limit`) into a [`FunctionChain`] executed by the server at a given [`FunctionChainStage`].
@@ -53,7 +54,7 @@
 
 use crate::proto::schema;
 use crate::v2::error::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 ///////////////////////////////////////////////////////////////////////////////
 // FunctionChainStage
@@ -77,6 +78,9 @@ pub enum FunctionChainStage {
     L2Rerank,
     /// Runs after query execution, transforming the final results.
     PostProcess,
+    /// Runs per-segment query candidate processing after visibility and predicates, before
+    /// final result truncation and output-field materialization.
+    QueryScan,
 }
 
 impl FunctionChainStage {
@@ -89,6 +93,7 @@ impl FunctionChainStage {
             Self::L1Rerank => schema::FunctionChainStage::L1Rerank,
             Self::L2Rerank => schema::FunctionChainStage::L2Rerank,
             Self::PostProcess => schema::FunctionChainStage::PostProcess,
+            Self::QueryScan => schema::FunctionChainStage::QueryScan,
         }
     }
 }
@@ -521,7 +526,8 @@ impl FunctionChainOp {
 /// An ordered rerank/refine plan executed by the server at a function chain stage.
 ///
 /// Compose operations fluently with [`Self::map`], [`Self::sort`], [`Self::limit`], or attach any
-/// raw [`FunctionChainOp`] with [`Self::add_op`], then attach the chain to a search request. The
+/// raw [`FunctionChainOp`] with [`Self::add_op`], then attach the chain to a search request (for
+/// rerank-stage chains) or to a query request (for `QueryScan`-stage chains such as grep). The
 /// stage must not remain [`FunctionChainStage::Unspecified`] and the chain cannot be combined with
 /// a search `ranker`.
 #[derive(Debug, Clone, PartialEq)]
@@ -530,6 +536,7 @@ pub struct FunctionChain {
     pub(crate) name: String,
     pub(crate) stage: FunctionChainStage,
     pub(crate) ops: Vec<FunctionChainOp>,
+    pub(crate) output_columns: Vec<String>,
 }
 
 impl FunctionChain {
@@ -539,6 +546,7 @@ impl FunctionChain {
             name: String::new(),
             stage: FunctionChainStage::Unspecified,
             ops: Vec::new(),
+            output_columns: Vec::new(),
         }
     }
 
@@ -632,6 +640,62 @@ impl FunctionChain {
         self
     }
 
+    /// Sets the output columns exported by a QueryScan- or PostProcess-stage chain and returns the
+    /// updated value.
+    ///
+    /// QueryScan- and PostProcess-stage chains export result columns by their output names in
+    /// `QueryResults.fields_data`; other stages must leave this empty. Requires a non-empty chain
+    /// name when set.
+    pub fn output_columns(mut self, values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.output_columns = values.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the output columns and returns this value for further mutation.
+    pub fn set_output_columns(
+        &mut self,
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> &mut Self {
+        self.output_columns = values.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Appends one output column and returns the updated value.
+    pub fn add_output_column(mut self, value: impl Into<String>) -> Self {
+        self.output_columns.push(value.into());
+        self
+    }
+
+    /// Returns the output columns exported by a QueryScan- or PostProcess-stage chain.
+    pub fn get_output_columns(&self) -> &[String] {
+        &self.output_columns
+    }
+
+    /// Appends a `grep` operation that matches a VarChar/Text field against an rg-style pattern.
+    ///
+    /// `arguments` is forwarded unchanged (for example `-i -e 'timeout'`); the server validates the
+    /// supported flags and patterns. Requires a [`FunctionChainStage::QueryScan`] chain, and exports
+    /// the matching-line details under `output`. The exported column must be listed in
+    /// [`Self::output_columns`] to appear in the query result.
+    pub fn grep(
+        mut self,
+        text_field: impl Into<String>,
+        arguments: impl Into<String>,
+        output: impl Into<String>,
+    ) -> Self {
+        let text_field = text_field.into();
+        let output = output.into();
+        let arguments = arguments.into();
+        self.ops.push(
+            FunctionChainOp::new()
+                .op("grep")
+                .inputs([text_field])
+                .outputs([output])
+                .add_param("arguments", arguments),
+        );
+        self
+    }
+
     /// Returns the chain name.
     pub fn get_name(&self) -> &str {
         &self.name
@@ -647,12 +711,15 @@ impl FunctionChain {
         &self.ops
     }
 
-    /// Validates that the chain can be attached to a search request.
+    /// Validates the chain can be attached to a search or query request.
+    ///
+    /// Rerank-stage chains attach to search requests; `QueryScan`-stage chains
+    /// (such as the grep chain built by [`Self::grep`]) attach to query requests.
     pub fn validate(&self) -> Result<()> {
         if self.stage == FunctionChainStage::Unspecified {
             return Err(Error::validation(
                 "function_chains".into(),
-                "UNSPECIFIED function chain stage is not supported for search".into(),
+                "UNSPECIFIED function chain stage is not supported for search or query".into(),
             ));
         }
         if self.ops.is_empty() {
@@ -660,6 +727,66 @@ impl FunctionChain {
                 "function_chains".into(),
                 "function chain must contain at least one operation".into(),
             ));
+        }
+        if self.stage == FunctionChainStage::QueryScan {
+            if self.ops.len() != 1 || self.ops[0].get_op() != "grep" {
+                return Err(Error::validation(
+                    "function_chains".into(),
+                    "a QueryScan-stage chain must contain exactly one grep operation".into(),
+                ));
+            }
+        }
+        if !self.output_columns.is_empty() {
+            if self.stage != FunctionChainStage::QueryScan
+                && self.stage != FunctionChainStage::PostProcess
+            {
+                return Err(Error::validation(
+                    "function_chains".into(),
+                    "output_columns are only supported on a QueryScan- or PostProcess-stage chain"
+                        .into(),
+                ));
+            }
+            if self.name.is_empty() {
+                return Err(Error::validation(
+                    "function_chains".into(),
+                    "a chain with output_columns requires a non-empty name".into(),
+                ));
+            }
+            let mut seen = HashSet::with_capacity(self.output_columns.len());
+            let produced: HashSet<&str> = self
+                .ops
+                .iter()
+                .flat_map(|op| op.outputs.iter().map(String::as_str))
+                .collect();
+            for column in &self.output_columns {
+                if column.is_empty() {
+                    return Err(Error::validation(
+                        "function_chains".into(),
+                        "output_columns must not contain empty names".into(),
+                    ));
+                }
+                validate_grep_field_name("output column", column)?;
+                if column == "_original_idx" {
+                    return Err(Error::validation(
+                        "function_chains".into(),
+                        "output_columns must not use the reserved _original_idx name".into(),
+                    ));
+                }
+                if !seen.insert(column) {
+                    return Err(Error::validation(
+                        "function_chains".into(),
+                        "output_columns must not contain duplicate names".into(),
+                    ));
+                }
+                if !produced.contains(column.as_str()) {
+                    return Err(Error::validation(
+                        "function_chains".into(),
+                        format!(
+                            "output_columns entry {column} must be produced by a chain operation"
+                        ),
+                    ));
+                }
+            }
         }
         for op in &self.ops {
             let op_name = op.get_op();
@@ -686,6 +813,60 @@ impl FunctionChain {
                             "function_chains".into(),
                             "map operation must write to at least one non-empty output name".into(),
                         ));
+                    }
+                }
+                "grep" => {
+                    if self.stage != FunctionChainStage::QueryScan {
+                        return Err(Error::validation(
+                            "function_chains".into(),
+                            "grep operation requires a QueryScan-stage chain".into(),
+                        ));
+                    }
+                    if op.inputs.len() != 1 || op.inputs[0].is_empty() {
+                        return Err(Error::validation(
+                            "function_chains".into(),
+                            "grep operation must specify exactly one non-empty input field".into(),
+                        ));
+                    }
+                    if op.outputs.len() != 1 || op.outputs[0].is_empty() {
+                        return Err(Error::validation(
+                            "function_chains".into(),
+                            "grep operation must write to exactly one non-empty output name".into(),
+                        ));
+                    }
+                    validate_grep_field_name("grep input", &op.inputs[0])?;
+                    validate_grep_field_name("grep output", &op.outputs[0])?;
+                    if op.inputs[0] == op.outputs[0] {
+                        return Err(Error::validation(
+                            "function_chains".into(),
+                            "grep operation output must not overwrite its input field".into(),
+                        ));
+                    }
+                    if !self.output_columns.is_empty()
+                        && !self
+                            .output_columns
+                            .iter()
+                            .any(|column| column == &op.outputs[0])
+                    {
+                        return Err(Error::validation(
+                            "function_chains".into(),
+                            "grep operation output must be listed in output_columns".into(),
+                        ));
+                    }
+                    if op.params.len() != 1 || !op.params.contains_key("arguments") {
+                        return Err(Error::validation(
+                            "function_chains".into(),
+                            "grep operation accepts only the arguments parameter".into(),
+                        ));
+                    }
+                    match op.params.get("arguments") {
+                        Some(FunctionParamValue::String(args)) if !args.trim().is_empty() => {}
+                        _ => {
+                            return Err(Error::validation(
+                                "function_chains".into(),
+                                "grep operation must specify non-empty string arguments".into(),
+                            ));
+                        }
                     }
                 }
                 "sort" => {
@@ -935,6 +1116,7 @@ impl FunctionChain {
                 .into_iter()
                 .map(FunctionChainOp::into_proto)
                 .collect(),
+            output_columns: self.output_columns,
             ..Default::default()
         }
     }
@@ -966,6 +1148,30 @@ fn validate_param_value_keys(value: &FunctionParamValue, context: &str) -> Resul
         }
         FunctionParamValue::Object(fields) => validate_param_keys(fields, context)?,
         _ => {}
+    }
+    Ok(())
+}
+
+/// Validates a grep field name the way the server's `validateGrepRepr` does: non-empty after
+/// trimming, no surrounding whitespace, and no `$` prefix (a reserved output-column marker).
+pub(crate) fn validate_grep_field_name(context: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::validation(
+            "function_chains".into(),
+            format!("{context} must not be empty after trimming"),
+        ));
+    }
+    if value.trim() != value {
+        return Err(Error::validation(
+            "function_chains".into(),
+            format!("{context} must not contain surrounding whitespace"),
+        ));
+    }
+    if value.starts_with('$') {
+        return Err(Error::validation(
+            "function_chains".into(),
+            format!("{context} must not start with the reserved $ prefix"),
+        ));
     }
     Ok(())
 }
@@ -1070,7 +1276,7 @@ pub mod fn_ {
 
 #[cfg(test)]
 mod tests {
-    use super::{col, fn_, FunctionChain, FunctionChainStage};
+    use super::{col, fn_, FunctionChain, FunctionChainOp, FunctionChainStage};
     use crate::proto::schema;
 
     #[test]
@@ -1586,5 +1792,250 @@ mod tests {
             }
             other => panic!("unexpected param value encoding: {other:?}"),
         }
+    }
+
+    #[test]
+    fn query_scan_stage_encodes_as_proto_seven() {
+        assert_eq!(FunctionChainStage::QueryScan.into_proto() as i32, 7);
+        let proto = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-i -e 'milvus'", "matches")
+            .output_columns(["matches"])
+            .into_proto();
+        assert_eq!(proto.stage, schema::FunctionChainStage::QueryScan as i32);
+        assert_eq!(proto.output_columns, ["matches"]);
+        assert_eq!(proto.ops.len(), 1);
+        assert_eq!(proto.ops[0].op, "grep");
+        assert_eq!(proto.ops[0].inputs, ["body"]);
+        assert_eq!(proto.ops[0].outputs, ["matches"]);
+    }
+
+    #[test]
+    fn grep_chain_validates() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches")
+            .output_columns(["matches"]);
+        chain.validate().expect("valid grep chain");
+    }
+
+    #[test]
+    fn grep_chain_rejects_non_query_scan_stage() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::L2Rerank)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches");
+        let error = chain
+            .validate()
+            .expect_err("grep requires a QueryScan stage");
+        assert!(error.to_string().contains("QueryScan"));
+    }
+
+    #[test]
+    fn query_scan_chain_requires_exactly_one_grep_operation() {
+        let non_grep = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .add_op(FunctionChainOp::new().op("limit").add_param("limit", 10));
+        let error = non_grep
+            .validate()
+            .expect_err("a QueryScan chain with a non-grep op must be rejected");
+        assert!(error.to_string().contains("exactly one grep"));
+
+        let two_ops = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches")
+            .grep("body", "-e 'timeout'", "matches2");
+        let error = two_ops
+            .validate()
+            .expect_err("a QueryScan chain with two grep ops must be rejected");
+        assert!(error.to_string().contains("exactly one grep"));
+    }
+
+    #[test]
+    fn grep_chain_rejects_empty_input_or_output_columns() {
+        let empty_input = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("", "-e 'timeout'", "matches");
+        let error = empty_input
+            .validate()
+            .expect_err("grep input must not be empty");
+        assert!(error.to_string().contains("input field"));
+
+        let no_output = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "");
+        assert!(no_output.validate().is_err());
+
+        let no_columns = FunctionChain::new()
+            .stage(FunctionChainStage::L2Rerank)
+            .name("grep")
+            .add_op(FunctionChainOp::new().op("map").outputs(["matches"]))
+            .output_columns(["matches"]);
+        let error = no_columns
+            .validate()
+            .expect_err("output_columns require a QueryScan or PostProcess stage");
+        assert!(error.to_string().contains("output_columns"));
+
+        let post_process = FunctionChain::new()
+            .stage(FunctionChainStage::PostProcess)
+            .name("post")
+            .add_op(
+                FunctionChainOp::new()
+                    .op("map")
+                    .expr(super::FunctionChainExpr::new().name("identity"))
+                    .outputs(["matches"]),
+            )
+            .output_columns(["matches"]);
+        post_process
+            .validate()
+            .expect("PostProcess output_columns are accepted");
+    }
+
+    #[test]
+    fn grep_chain_rejects_duplicate_and_reserved_output_columns() {
+        let duplicate = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches")
+            .output_columns(["matches", "matches"]);
+        let error = duplicate
+            .validate()
+            .expect_err("duplicate output columns must be rejected");
+        assert!(error.to_string().contains("duplicate"));
+
+        let reserved = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches")
+            .output_columns(["_original_idx"]);
+        let error = reserved
+            .validate()
+            .expect_err("the reserved _original_idx output column must be rejected");
+        assert!(error.to_string().contains("_original_idx"));
+    }
+
+    #[test]
+    fn grep_chain_rejects_output_not_listed_in_output_columns() {
+        let missing = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches")
+            .output_columns(["other"]);
+        let error = missing
+            .validate()
+            .expect_err("grep output must be listed in output_columns");
+        assert!(error.to_string().contains("output_columns"));
+
+        // A filter-only grep chain with empty output_columns is valid.
+        let no_columns = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches");
+        assert!(no_columns.validate().is_ok());
+    }
+
+    #[test]
+    fn grep_chain_rejects_output_overwriting_its_input() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "body");
+        let error = chain
+            .validate()
+            .expect_err("grep output must not overwrite its input field");
+        assert!(error.to_string().contains("overwrite"));
+    }
+
+    #[test]
+    fn grep_chain_rejects_reserved_prefix_and_whitespace_in_field_names() {
+        let reserved_output = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "$matches")
+            .output_columns(["$matches"]);
+        let error = reserved_output
+            .validate()
+            .expect_err("a $ prefix on the grep output must be rejected");
+        assert!(error.to_string().contains("reserved $ prefix"));
+
+        let reserved_input = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("$body", "-e 'timeout'", "matches")
+            .output_columns(["matches"]);
+        let error = reserved_input
+            .validate()
+            .expect_err("a $ prefix on the grep input must be rejected");
+        assert!(error.to_string().contains("reserved $ prefix"));
+
+        let padded_column = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-e 'timeout'", "matches")
+            .output_columns([" matches"]);
+        let error = padded_column
+            .validate()
+            .expect_err("surrounding whitespace in output_columns must be rejected");
+        assert!(error.to_string().contains("surrounding whitespace"));
+    }
+
+    #[test]
+    fn grep_chain_rejects_output_column_not_produced_by_any_op() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .grep("body", "-i", "matches")
+            .output_columns(["matches", "bogus"]);
+        let error = chain
+            .validate()
+            .expect_err("an output column not produced by any op must be rejected");
+        assert!(error.to_string().contains("produced by a chain operation"));
+    }
+
+    #[test]
+    fn grep_chain_rejects_extra_params_beyond_arguments() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .add_op(
+                FunctionChainOp::new()
+                    .op("grep")
+                    .inputs(["body"])
+                    .outputs(["matches"])
+                    .add_param("arguments", "-i")
+                    .add_param("limit", 10),
+            )
+            .output_columns(["matches"]);
+        let error = chain
+            .validate()
+            .expect_err("a grep op with params beyond arguments must be rejected");
+        assert!(error
+            .to_string()
+            .contains("accepts only the arguments parameter"));
+    }
+
+    #[test]
+    fn grep_chain_rejects_empty_arguments() {
+        let chain = FunctionChain::new()
+            .stage(FunctionChainStage::QueryScan)
+            .name("grep")
+            .add_op(
+                FunctionChainOp::new()
+                    .op("grep")
+                    .inputs(["body"])
+                    .outputs(["matches"])
+                    .add_param("arguments", ""),
+            )
+            .output_columns(["matches"]);
+        let error = chain
+            .validate()
+            .expect_err("a grep op with empty arguments must be rejected");
+        assert!(error.to_string().contains("non-empty string arguments"));
     }
 }

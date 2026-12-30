@@ -209,6 +209,10 @@ name = "v2_geometry_field"
 path = "examples/v2/geometry_field.rs"
 
 [[example]]
+name = "v2_grep"
+path = "examples/v2/grep.rs"
+
+[[example]]
 name = "v2_group_by"
 path = "examples/v2/group_by.rs"
 

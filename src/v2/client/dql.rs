@@ -82,6 +82,45 @@ impl ClientV2 {
         result
     }
 
+    /// Matches a VarChar/Text field against an rg-style pattern and returns query rows enriched
+    /// with a matching-line details column.
+    ///
+    /// Runs a `QueryScan`-stage grep function chain through ordinary query semantics; requires a
+    /// server supporting QueryScan. The response's `match_field` column carries one JSON object
+    /// per selected input whose `items` array describes matched lines (`type` `match`/`context`,
+    /// `text`, `line_number`, `absolute_offset`, `starts`, `ends`); `-c`/`-l` arguments produce a
+    /// count object or an empty object instead. The exact shape is server-defined and may evolve.
+    ///
+    /// ```
+    /// # use milvus::v2::prelude::*;
+    /// # use milvus::v2::error::Result;
+    /// # async fn example(client: &ClientV2) -> Result<()> {
+    /// let request = GrepRequest::builder()
+    ///     .collection_name("books")
+    ///     .text_field("body")
+    ///     .args("-i -e 'milvus'")
+    ///     .limit(20)
+    ///     .build()?;
+    /// let response = client.grep(request).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn grep(
+        &self,
+        request: request::dql::GrepRequest,
+    ) -> Result<response::dql::QueryResponse> {
+        self.grep_with_cluster(request, "").await
+    }
+
+    pub(super) async fn grep_with_cluster(
+        &self,
+        request: request::dql::GrepRequest,
+        cluster_id: &str,
+    ) -> Result<response::dql::QueryResponse> {
+        let query = request.into_query_request()?;
+        self.query_with_cluster(query, cluster_id).await
+    }
+
     /// Retrieves entities by their primary-key values.
     ///
     /// The client resolves the collection's primary-key field from its schema, so callers provide

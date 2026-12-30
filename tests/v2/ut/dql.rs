@@ -873,3 +873,41 @@ async fn execute_dql_surfaces_an_outer_status_failure() {
     assert_eq!(server.service.call_count("execute_dql"), 1);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn grep_runs_a_query_with_a_query_scan_function_chain() {
+    let server = MockServer::start().await;
+
+    let response = server
+        .client
+        .grep(
+            GrepRequest::builder()
+                .collection_name("books")
+                .text_field("text")
+                .args("-i -e 'milvus'")
+                .output_fields(["id", "text"])
+                .limit(20)
+                .build()
+                .expect("valid grep request"),
+        )
+        .await
+        .expect("mock grep succeeds");
+
+    assert_query_response(&response);
+    assert_eq!(server.service.call_count("query"), 1);
+    let request = server.service.request_text("query");
+    assert!(
+        request.contains("FunctionChain"),
+        "query request must carry a function chain: {request}"
+    );
+    server.assert_request_contains("query", &["\"grep\""]);
+
+    assert!(GrepRequest::builder()
+        .collection_name("books")
+        .text_field("")
+        .args("-i")
+        .build()
+        .is_err());
+    assert_eq!(server.service.call_count("query"), 1);
+    server.shutdown().await;
+}
