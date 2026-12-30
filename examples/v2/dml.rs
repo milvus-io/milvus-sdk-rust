@@ -27,6 +27,7 @@ const COLLECTION: &str = "RUST_V2_DML";
 const PRIMARY: &str = "pk";
 const VECTOR: &str = "vector";
 const TEXT: &str = "text";
+const VERSION: &str = "version";
 const DIMENSION: usize = 4;
 
 async fn print_row_count(client: &ClientV2, level: sdk::ConsistencyLevel) -> Result<()> {
@@ -64,6 +65,12 @@ async fn build_collection(client: &ClientV2, auto_id: bool) -> Result<Vec<i64>> 
                 .name(TEXT)
                 .data_type(sdk::DataType::VarChar)
                 .max_length(100),
+        )
+        .add_field(
+            sdk::FieldSchema::new()
+                .name(VERSION)
+                .data_type(sdk::DataType::Int64)
+                .nullable(true),
         );
     drop_collection(client, COLLECTION).await;
     client
@@ -108,6 +115,7 @@ async fn build_collection(client: &ClientV2, auto_id: bool) -> Result<Vec<i64>> 
             VECTOR,
             vec![float_vector(DIMENSION), float_vector(DIMENSION)],
         ),
+        sdk::FieldData::int64(VERSION, vec![1, 1]),
     ];
     if !auto_id {
         columns.push(sdk::FieldData::int64(PRIMARY, vec![10_000, 10_001]));
@@ -124,8 +132,11 @@ async fn build_collection(client: &ClientV2, auto_id: bool) -> Result<Vec<i64>> 
 
     let rows: Vec<_> = (0..100)
         .map(|id| {
-            let mut row =
-                json!({TEXT: format!("hello world {id}"), VECTOR: float_vector(DIMENSION)});
+            let mut row = json!({
+                TEXT: format!("hello world {id}"),
+                VECTOR: float_vector(DIMENSION),
+                VERSION: 1,
+            });
             if !auto_id {
                 row[PRIMARY] = json!(id);
             }
@@ -174,6 +185,71 @@ async fn query(client: &ClientV2, filter: &str, level: sdk::ConsistencyLevel) ->
 async fn do_dml(client: &ClientV2, auto_id: bool) -> Result<()> {
     println!("\n================== auto_id: {auto_id} ==================");
     let ids = build_collection(client, auto_id).await?;
+
+    // Conditional upsert: only rows whose supplied `version` column passes the
+    // comparison (Gt) are written. The stored version is 1, so a stale write
+    // (version 0) must be skipped while a newer write (version 2) is applied.
+    let conditional_pk = ids[1];
+    let stale = client
+        .upsert(
+            UpsertRequest::builder()
+                .insert(
+                    InsertRequest::builder()
+                        .collection_name(COLLECTION)
+                        .rows(vec![json!({
+                            PRIMARY: conditional_pk,
+                            VERSION: 0,
+                            TEXT: "stale conditional write".to_owned(),
+                        })])
+                        .build()?,
+                )
+                .write_condition(
+                    WriteCondition::new()
+                        .field(VERSION)
+                        .op(WriteConditionOp::Gt),
+                )
+                .build()?,
+        )
+        .await?;
+    println!(
+        "conditional upsert with stale version {} wrote {} rows (expected 0)",
+        VERSION,
+        stale.upsert_count()
+    );
+    assert_eq!(
+        stale.upsert_count(),
+        0,
+        "stale version {VERSION} write must be rejected by the gt condition"
+    );
+
+    let fresh = client
+        .upsert(
+            UpsertRequest::builder()
+                .insert(
+                    InsertRequest::builder()
+                        .collection_name(COLLECTION)
+                        .rows(vec![json!({
+                            PRIMARY: conditional_pk,
+                            VERSION: 2,
+                            TEXT: "fresh conditional write".to_owned(),
+                        })])
+                        .build()?,
+                )
+                .write_condition(WriteCondition::new().field(VERSION))
+                .build()?,
+        )
+        .await?;
+    println!(
+        "conditional upsert with fresh version {} wrote {} rows (expected 1)",
+        VERSION,
+        fresh.upsert_count()
+    );
+    assert_eq!(
+        fresh.upsert_count(),
+        1,
+        "fresh version {VERSION} write must be applied by the gt condition"
+    );
+
     let old_ids = [ids[1], *ids.last().expect("insert returned IDs")];
     let rows: Vec<_> = old_ids
         .iter()

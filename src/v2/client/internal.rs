@@ -196,6 +196,7 @@ impl ClientV2 {
         is_upsert: bool,
         partial_update: bool,
         field_ops: &[FieldPartialUpdateOp],
+        write_condition: Option<&request::dml::WriteCondition>,
     ) -> Result<ResolvedData> {
         if columns.is_empty() == rows.is_empty() {
             return Err(Error::validation(
@@ -213,6 +214,7 @@ impl ClientV2 {
             is_upsert,
             partial_update,
             field_ops,
+            write_condition,
         );
         if !matches!(&resolved, Err(Error::Validation(_))) {
             return resolved.map(|row_count| ResolvedData {
@@ -233,6 +235,7 @@ impl ClientV2 {
             is_upsert,
             partial_update,
             field_ops,
+            write_condition,
         )?;
         Ok(ResolvedData {
             canonical_collection_name: canonical_collection_name(&description, collection),
@@ -293,6 +296,7 @@ fn validate_data_with_description(
     is_upsert: bool,
     partial_update: bool,
     field_ops: &[FieldPartialUpdateOp],
+    write_condition: Option<&request::dml::WriteCondition>,
 ) -> Result<usize> {
     let collection_schema = description
         .schema
@@ -307,14 +311,110 @@ fn validate_data_with_description(
         };
         validate_columns_against_schema(&columns, collection_schema, is_upsert, partial_update)?;
         validate_field_partial_update_ops(field_ops, collection_schema, &columns)?;
+        validate_write_condition(write_condition, collection_schema, &columns)?;
         row_count
     } else {
         let row_count = request::dml::validate_columns(columns)?;
         validate_columns_against_schema(columns, collection_schema, is_upsert, partial_update)?;
         validate_field_partial_update_ops(field_ops, collection_schema, columns)?;
+        validate_write_condition(write_condition, collection_schema, columns)?;
         row_count
     };
     Ok(row_count)
+}
+
+fn validate_write_condition(
+    condition: Option<&request::dml::WriteCondition>,
+    collection: &schema::CollectionSchema,
+    fields: &[FieldData],
+) -> Result<()> {
+    let Some(condition) = condition else {
+        return Ok(());
+    };
+    let field_name = condition.get_field();
+    if collection
+        .struct_array_fields
+        .iter()
+        .any(|f| f.name == field_name)
+    {
+        return Err(Error::validation(
+            field_name.to_owned(),
+            "write_condition version column must not be a struct field or subfield".into(),
+        ));
+    }
+    let field = collection
+        .fields
+        .iter()
+        .find(|field| field.name == field_name);
+    if field.is_none() && is_struct_sub_field_name(&field_name, &collection.struct_array_fields) {
+        return Err(Error::validation(
+            field_name.to_owned(),
+            "write_condition version column must not be a struct field or subfield".into(),
+        ));
+    }
+    let field = field.ok_or_else(|| {
+        Error::validation(
+            field_name.to_owned(),
+            "write_condition field is absent from the collection schema".into(),
+        )
+    })?;
+    let is_integer_scalar = matches!(
+        schema::DataType::try_from(field.data_type).ok(),
+        Some(
+            schema::DataType::Int8
+                | schema::DataType::Int16
+                | schema::DataType::Int32
+                | schema::DataType::Int64
+        )
+    );
+    if !is_integer_scalar {
+        return Err(Error::validation(
+            field_name.to_owned(),
+            "write_condition version column must be an Int8/Int16/Int32/Int64 scalar field".into(),
+        ));
+    }
+    if field.is_primary_key || field.is_partition_key || field.is_clustering_key {
+        return Err(Error::validation(
+            field_name.to_owned(),
+            "write_condition version column must not be a primary, partition, or clustering key"
+                .into(),
+        ));
+    }
+    if field.is_dynamic {
+        return Err(Error::validation(
+            field_name.to_owned(),
+            "write_condition version column must not be a dynamic field".into(),
+        ));
+    }
+    if !fields.iter().any(|field| field.name() == field_name) {
+        return Err(Error::validation(
+            field_name.to_owned(),
+            "write_condition version column must be supplied in the upsert payload".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns whether `field_name` refers to a struct sub-field rather than a top-level field.
+///
+/// The server may store a sub-field added via `add_collection_field("clips[note]")` under the
+/// bracketed name while create-time sub-fields carry the plain name, so both the bracketed
+/// reference (`clips[note]`) and the plain reference (`note`) are matched against either wire
+/// form. The caller must ensure `field_name` is not a top-level
+/// [`schema::CollectionSchema::fields`] entry first; a top-level field sharing a sub-field name
+/// takes precedence.
+fn is_struct_sub_field_name(
+    field_name: &str,
+    struct_array_fields: &[schema::StructArrayFieldSchema],
+) -> bool {
+    struct_array_fields.iter().any(|f| {
+        f.fields.iter().any(|sub| {
+            let plain_sub = crate::v2::types::strip_struct_sub_field_name(&f.name, &sub.name);
+            sub.name == field_name
+                || crate::v2::types::strip_struct_sub_field_name(&f.name, &field_name) == sub.name
+                || field_name == plain_sub
+        })
+    })
 }
 
 fn validate_field_partial_update_ops(
@@ -1852,10 +1952,12 @@ mod tests {
         columns_to_proto, columns_to_proto_with_ops, json_bf16_vector, json_f16_vector,
         json_f32_vector, json_sparse_vector, json_values_to_field_data, parse_path_replace,
         rows_to_columns, validate_column_type, validate_columns_against_schema,
-        validate_field_partial_update_ops, ALLOW_INSERT_AUTO_ID,
+        validate_field_partial_update_ops, validate_write_condition, ALLOW_INSERT_AUTO_ID,
     };
     use crate::proto::{common, schema};
-    use crate::v2::types::{FieldData, FieldPartialUpdateOp, FieldPartialUpdateOpType};
+    use crate::v2::types::{
+        FieldData, FieldPartialUpdateOp, FieldPartialUpdateOpType, WriteCondition, WriteConditionOp,
+    };
     use serde_json::json;
 
     fn field(id: i64, name: &str, data_type: schema::DataType) -> schema::FieldSchema {
@@ -3245,5 +3347,146 @@ mod tests {
             .field_name("tags")
             .op_type(FieldPartialUpdateOpType::ArrayAppend);
         assert!(validate_field_partial_update_ops(&[omitted], &collection, &[]).is_err());
+    }
+
+    #[test]
+    fn write_condition_requires_a_supplied_integer_scalar_schema_field() {
+        let mut id = field(100, "id", schema::DataType::Int64);
+        id.is_primary_key = true;
+        let version = field(101, "version", schema::DataType::Int64);
+        let text = field(102, "note", schema::DataType::VarChar);
+        let collection = schema::CollectionSchema {
+            fields: vec![id, version, text],
+            ..Default::default()
+        };
+        let condition = || WriteCondition::new().field("version");
+        let payload = vec![
+            FieldData::Int64 {
+                name: "id".into(),
+                values: vec![1],
+            },
+            FieldData::Int64 {
+                name: "version".into(),
+                values: vec![7],
+            },
+        ];
+
+        validate_write_condition(Some(&condition()), &collection, &payload)
+            .expect("integer scalar version column passes");
+
+        let missing_payload = vec![FieldData::Int64 {
+            name: "id".into(),
+            values: vec![1],
+        }];
+        assert!(
+            validate_write_condition(Some(&condition()), &collection, &missing_payload).is_err()
+        );
+
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("absent")),
+            &collection,
+            &payload
+        )
+        .is_err());
+
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("note")),
+            &collection,
+            &payload
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn write_condition_rejects_key_and_struct_subfield_columns() {
+        let mut id = field(100, "id", schema::DataType::Int64);
+        id.is_primary_key = true;
+        let mut partition = field(101, "part", schema::DataType::Int64);
+        partition.is_partition_key = true;
+        let mut dynamic = field(102, "extra", schema::DataType::Int64);
+        dynamic.is_dynamic = true;
+        let collection = schema::CollectionSchema {
+            fields: vec![id, partition, dynamic],
+            struct_array_fields: vec![schema::StructArrayFieldSchema {
+                name: "events".into(),
+                fields: vec![field(103, "version", schema::DataType::Int64)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let payload = vec![FieldData::Int64 {
+            name: "id".into(),
+            values: vec![1],
+        }];
+
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("id")),
+            &collection,
+            &payload
+        )
+        .is_err());
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("part")),
+            &collection,
+            &payload
+        )
+        .is_err());
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("extra")),
+            &collection,
+            &payload
+        )
+        .is_err());
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("events")),
+            &collection,
+            &payload
+        )
+        .is_err());
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("version")),
+            &collection,
+            &payload
+        )
+        .is_err());
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("events[version]")),
+            &collection,
+            &payload
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn write_condition_rejects_plain_reference_to_bracketed_stored_subfield() {
+        // A sub-field added via add_collection_field("events[note]") may be stored under the
+        // bracketed wire name; a plain `note` reference must still be rejected as a struct
+        // subfield rather than reported as absent from the schema.
+        let collection = schema::CollectionSchema {
+            fields: vec![],
+            struct_array_fields: vec![schema::StructArrayFieldSchema {
+                name: "events".into(),
+                fields: vec![field(103, "events[note]", schema::DataType::Int64)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let payload = vec![FieldData::Int64 {
+            name: "id".into(),
+            values: vec![1],
+        }];
+
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("note")),
+            &collection,
+            &payload
+        )
+        .is_err());
+        assert!(validate_write_condition(
+            Some(&WriteCondition::new().field("events[note]")),
+            &collection,
+            &payload
+        )
+        .is_err());
     }
 }
