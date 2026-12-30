@@ -1507,6 +1507,153 @@ impl SearchRequestBuilder {
     }
 }
 
+/// Maximum `timeout_ms` accepted by [`ExecuteDqlRequest`], mirroring the server's
+/// `math.MaxInt64 / int64(time.Millisecond)` limit.
+const EXECUTE_DQL_TIMEOUT_MS_MAX: i64 = 9_223_372_036_854;
+
+///////////////////////////////////////////////////////////////////////////////
+// ExecuteDqlRequest
+///////////////////////////////////////////////////////////////////////////////
+/// Parameters for the ClientV2 execute_dql operation.
+///
+/// Executes an ordered batch of read-only DQL requests in a single `ExecuteDQL`
+/// RPC. Each item is a [`SearchRequest`] that may target a different database
+/// (via `database_name`) and collection. Results are returned in the same
+/// positional order, one per request, each carrying its own success or failure.
+///
+/// ```
+/// use milvus::v2::request::dql::{ExecuteDqlRequest, SearchRequest};
+/// use milvus::v2::types::SearchVectors;
+///
+/// let request = ExecuteDqlRequest::builder()
+///     .requests(vec![SearchRequest::builder()
+///         .collection_name("books")
+///         .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+///         .build()?])
+///     .max_concurrency(2)
+///     .build()?;
+/// assert_eq!(request.requests().len(), 1);
+/// assert_eq!(request.max_concurrency(), 2);
+/// # Ok::<(), milvus::v2::error::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ExecuteDqlRequest {
+    pub(crate) requests: Vec<SearchRequest>,
+    pub(crate) max_concurrency: u32,
+    pub(crate) timeout_ms: Option<i64>,
+}
+
+impl ExecuteDqlRequest {
+    fn empty() -> Self {
+        Self {
+            requests: Vec::new(),
+            max_concurrency: 0,
+            timeout_ms: None,
+        }
+    }
+
+    /// Creates a builder for this request.
+    pub fn builder() -> ExecuteDqlRequestBuilder {
+        ExecuteDqlRequestBuilder {
+            value: Self::empty(),
+        }
+    }
+
+    /// Converts this request back into a builder while preserving its current values.
+    pub fn into_builder(self) -> ExecuteDqlRequestBuilder {
+        ExecuteDqlRequestBuilder { value: self }
+    }
+
+    /// Returns the ordered DQL requests.
+    pub fn requests(&self) -> &[SearchRequest] {
+        &self.requests
+    }
+
+    /// Returns the maximum number of concurrent sub-requests executed on the server.
+    pub fn max_concurrency(&self) -> u32 {
+        self.max_concurrency
+    }
+
+    /// Returns the shared server-side execution budget in milliseconds.
+    pub fn timeout_ms(&self) -> Option<i64> {
+        self.timeout_ms
+    }
+
+    pub(crate) fn into_proto(
+        items: Vec<milvus::SearchRequest>,
+        max_concurrency: u32,
+        timeout_ms: Option<i64>,
+    ) -> milvus::ExecuteDqlRequest {
+        milvus::ExecuteDqlRequest {
+            base: None,
+            requests: items
+                .into_iter()
+                .map(|search| milvus::DqlRequest {
+                    request: Some(milvus::dql_request::Request::Search(search)),
+                    ..Default::default()
+                })
+                .collect(),
+            max_concurrency,
+            timeout_ms,
+            ..Default::default()
+        }
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// ExecuteDqlRequestBuilder
+///////////////////////////////////////////////////////////////////////////////
+/// Builder for ExecuteDqlRequest.
+#[derive(Debug, Clone)]
+pub struct ExecuteDqlRequestBuilder {
+    value: ExecuteDqlRequest,
+}
+
+impl ExecuteDqlRequestBuilder {
+    /// Sets the ordered DQL requests and returns the updated value.
+    pub fn requests(mut self, values: Vec<SearchRequest>) -> Self {
+        self.value.requests = values;
+        self
+    }
+
+    /// Appends one DQL request and returns the updated value.
+    pub fn add_request(mut self, value: SearchRequest) -> Self {
+        self.value.requests.push(value);
+        self
+    }
+
+    /// Sets the maximum number of concurrent sub-requests executed on the server and returns the
+    /// updated value.
+    ///
+    /// `0` uses the server default.
+    pub fn max_concurrency(mut self, value: u32) -> Self {
+        self.value.max_concurrency = value;
+        self
+    }
+
+    /// Sets the shared server-side execution budget in milliseconds and returns the updated value.
+    ///
+    /// The budget is a non-negative whole-millisecond value; `0` exhausts the budget immediately
+    /// and `None` omits it. The maximum supported budget is `EXECUTE_DQL_TIMEOUT_MS_MAX` ms.
+    pub fn timeout_ms(mut self, value: i64) -> Self {
+        self.value.timeout_ms = Some(value);
+        self
+    }
+
+    /// Validates the configured values and builds the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::v2::error::Error::Validation`] when:
+    /// - `requests` must not be empty
+    /// - `timeout_ms` must be non-negative and within `[0, EXECUTE_DQL_TIMEOUT_MS_MAX]`
+    pub fn build(self) -> Result<ExecuteDqlRequest> {
+        validate_execute_dql_request(&self.value)?;
+        Ok(self.value)
+    }
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // SubSearchRequest
 ///////////////////////////////////////////////////////////////////////////////
@@ -2601,6 +2748,19 @@ fn search_vectors_are_empty(vectors: &SearchVectors) -> bool {
         SearchVectors::EmbeddedText(values) => values.is_empty(),
         SearchVectors::EmbeddingLists(values) => values.is_empty(),
     }
+}
+
+fn validate_execute_dql_request(value: &ExecuteDqlRequest) -> Result<()> {
+    required_slice("requests", &value.requests)?;
+    if let Some(timeout_ms) = value.timeout_ms {
+        if !(0..=EXECUTE_DQL_TIMEOUT_MS_MAX).contains(&timeout_ms) {
+            return Err(Error::validation(
+                "timeout_ms".into(),
+                format!("must be within [0, {EXECUTE_DQL_TIMEOUT_MS_MAX}]"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_sub_search_request(value: &SubSearchRequest) -> Result<()> {
@@ -4848,5 +5008,91 @@ mod bytes_template_tests {
             .unwrap();
         let proto = sub.into_proto("default", 0).unwrap();
         assert_bytes_val(&proto.expr_template_values["blob"], &blob);
+    }
+
+    #[test]
+    fn execute_dql_request_default_values() {
+        let value = ExecuteDqlRequest::empty();
+        assert!(value.requests().is_empty());
+        assert_eq!(value.max_concurrency(), 0);
+        assert_eq!(value.timeout_ms(), None);
+        assert!(ExecuteDqlRequest::builder().build().is_err());
+    }
+
+    #[test]
+    fn execute_dql_request_populated_values() {
+        let first = SearchRequest::builder()
+            .collection_name("books")
+            .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+            .build()
+            .expect("valid search request");
+        let second = SearchRequest::builder()
+            .collection_name("articles")
+            .vectors(SearchVectors::Float(vec![vec![0.3, 0.4]]))
+            .build()
+            .expect("valid search request");
+        let value = ExecuteDqlRequest::builder()
+            .requests(vec![first.clone()])
+            .add_request(second.clone())
+            .max_concurrency(3)
+            .timeout_ms(2_000)
+            .build()
+            .expect("valid execute_dql request");
+        assert_eq!(value.requests(), &[first, second]);
+        assert_eq!(value.max_concurrency(), 3);
+        assert_eq!(value.timeout_ms(), Some(2_000));
+
+        let rebuilt = value.clone().into_builder().build().expect("rebuilt");
+        assert_eq!(rebuilt, value);
+    }
+
+    #[test]
+    fn execute_dql_request_rejects_invalid_ranges() {
+        let item = || {
+            SearchRequest::builder()
+                .collection_name("books")
+                .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+                .build()
+                .expect("valid search request")
+        };
+        assert!(ExecuteDqlRequest::builder().build().is_err());
+        assert!(ExecuteDqlRequest::builder()
+            .requests(vec![item()])
+            .timeout_ms(-1)
+            .build()
+            .is_err());
+        assert!(ExecuteDqlRequest::builder()
+            .requests(vec![item()])
+            .timeout_ms(9_223_372_036_855)
+            .build()
+            .is_err());
+        assert!(ExecuteDqlRequest::builder()
+            .requests(vec![item()])
+            .timeout_ms(0)
+            .build()
+            .is_ok());
+    }
+
+    #[test]
+    fn execute_dql_request_encodes_the_wire_shape() {
+        let search = SearchRequest::builder()
+            .collection_name("books")
+            .vectors(SearchVectors::Float(vec![vec![0.1, 0.2]]))
+            .build()
+            .expect("valid search request");
+        let proto = search
+            .clone()
+            .into_proto("default", 0)
+            .expect("encode search");
+        let batch = ExecuteDqlRequest::into_proto(vec![proto], 3, Some(1_000));
+        assert_eq!(batch.requests.len(), 1);
+        assert_eq!(batch.max_concurrency, 3);
+        assert_eq!(batch.timeout_ms, Some(1_000));
+        match &batch.requests[0].request {
+            Some(milvus::dql_request::Request::Search(item)) => {
+                assert_eq!(item.collection_name, "books");
+            }
+            other => panic!("unexpected DqlRequest payload: {other:?}"),
+        }
     }
 }

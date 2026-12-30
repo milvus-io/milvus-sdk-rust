@@ -21,6 +21,7 @@
 //! borrowed row iterators avoid materializing every result as an owned JSON map.
 
 use crate::proto::{milvus, schema};
+use crate::v2::error::status_to_result;
 use crate::v2::error::{Error, Result};
 use crate::v2::types::select_field_data_rows;
 use crate::v2::types::Ids;
@@ -2040,6 +2041,130 @@ fn split_field_data(data: FieldData, sizes: &[usize]) -> Option<Vec<FieldData>> 
                 .map(|(data, valid_data)| FieldData::nullable(data, valid_data).ok())
                 .collect()
         }
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// DqlResult
+///////////////////////////////////////////////////////////////////////////////
+/// Message shared by every decode path that sees an ExecuteDQL item succeed
+/// without a search payload, so the wording cannot drift between sites.
+const EXECUTE_DQL_MISSING_RESULT: &str = "execute_dql item succeeded without a result";
+
+/// The result or error at one position in an [`ExecuteDqlResponse`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct DqlResult {
+    pub(crate) result: Option<SearchResponse>,
+    pub(crate) error: Option<Error>,
+}
+
+impl DqlResult {
+    /// Returns whether the server completed this item successfully, including empty hits.
+    pub fn ok(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// Returns the decoded search response for this item, if it succeeded.
+    pub fn result(&self) -> Option<&SearchResponse> {
+        self.result.as_ref()
+    }
+
+    /// Returns the per-item failure, if any.
+    pub fn error(&self) -> Option<&Error> {
+        self.error.as_ref()
+    }
+
+    /// Returns this item's result or raises its original error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the item's original [`crate::v2::error::Error`] when the item failed, or a
+    /// [`crate::v2::error::Error::MalformedResponse`] when the item succeeded without a payload.
+    pub fn into_result(self) -> Result<SearchResponse> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        self.result
+            .ok_or_else(|| Error::MalformedResponse(EXECUTE_DQL_MISSING_RESULT.into()))
+    }
+
+    fn from_proto(value: milvus::DqlResult) -> Self {
+        if let Some(error) = status_to_result(&value.status).err() {
+            return Self {
+                result: None,
+                error: Some(error),
+            };
+        }
+        let decoded = value
+            .result
+            .ok_or_else(|| Error::MalformedResponse(EXECUTE_DQL_MISSING_RESULT.into()))
+            .and_then(|result| match result {
+                milvus::dql_result::Result::Search(search) => {
+                    if let Some(status) = search.status.as_ref() {
+                        if let Some(error) = status_to_result(&Some(status.clone())).err() {
+                            return Err(error);
+                        }
+                    }
+                    SearchResponse::from_proto(search)
+                }
+            });
+        match decoded {
+            Ok(result) => Self {
+                result: Some(result),
+                error: None,
+            },
+            Err(error) => Self {
+                result: None,
+                error: Some(error),
+            },
+        }
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// ExecuteDqlResponse
+///////////////////////////////////////////////////////////////////////////////
+/// Response returned by the ClientV2 execute_dql operation.
+///
+/// One [`DqlResult`] per input request in positional order. Each item carries
+/// its own success or failure; use [`DqlResult::ok`] and [`DqlResult::into_result`]
+/// to resolve individual results.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ExecuteDqlResponse {
+    pub(crate) results: Vec<DqlResult>,
+}
+
+impl ExecuteDqlResponse {
+    /// Returns the per-request results in input order.
+    pub fn results(&self) -> &[DqlResult] {
+        &self.results
+    }
+
+    /// Returns the number of items in the batch.
+    pub fn len(&self) -> usize {
+        self.results.len()
+    }
+
+    /// Returns whether the batch is empty.
+    pub fn is_empty(&self) -> bool {
+        self.results.is_empty()
+    }
+
+    pub(crate) fn from_proto(value: milvus::ExecuteDqlResponse, expected: usize) -> Result<Self> {
+        if value.results.len() != expected {
+            return Err(Error::MalformedResponse(format!(
+                "execute_dql response contains {} results for {expected} requests",
+                value.results.len()
+            )));
+        }
+        let results = value
+            .results
+            .into_iter()
+            .map(DqlResult::from_proto)
+            .collect();
+        Ok(Self { results })
     }
 }
 
@@ -4568,5 +4693,155 @@ mod builder_value_tests {
         );
         assert_eq!(value.scanned_total_bytes().to_owned(), scanned_total_bytes);
         assert_eq!(value.cache_hit_ratio().to_owned(), cache_hit_ratio);
+    }
+
+    fn search_results_proto() -> milvus::SearchResults {
+        milvus::SearchResults {
+            results: Some(schema::SearchResultData {
+                num_queries: 1,
+                top_k: 1,
+                topks: vec![1],
+                scores: vec![0.9],
+                ids: Some(schema::IDs {
+                    id_field: Some(schema::i_ds::IdField::IntId(schema::LongArray {
+                        data: vec![1],
+                    })),
+                    ..Default::default()
+                }),
+                fields_data: vec![schema::FieldData {
+                    r#type: schema::DataType::Int64 as i32,
+                    field_name: "id".into(),
+                    field: Some(schema::field_data::Field::Scalars(schema::ScalarField {
+                        data: Some(schema::scalar_field::Data::LongData(schema::LongArray {
+                            data: vec![1],
+                        })),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                output_fields: vec!["id".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn execute_dql_response_decodes_ok_items_and_preserves_errors() {
+        let proto = milvus::ExecuteDqlResponse {
+            status: Some(crate::proto::common::Status {
+                code: crate::proto::common::ErrorCode::Success as i32,
+                ..Default::default()
+            }),
+            results: vec![
+                milvus::DqlResult {
+                    status: Some(crate::proto::common::Status {
+                        code: crate::proto::common::ErrorCode::Success as i32,
+                        ..Default::default()
+                    }),
+                    result: Some(milvus::dql_result::Result::Search(search_results_proto())),
+                },
+                milvus::DqlResult {
+                    status: Some(crate::proto::common::Status {
+                        code: crate::proto::common::ErrorCode::UnexpectedError as i32,
+                        reason: "boom".into(),
+                        ..Default::default()
+                    }),
+                    result: None,
+                },
+            ],
+        };
+        let response = super::ExecuteDqlResponse::from_proto(proto, 2).expect("decode batch");
+        assert_eq!(response.len(), 2);
+        let first = &response.results()[0];
+        assert!(first.ok());
+        assert!(first.error().is_none());
+        assert_eq!(
+            first
+                .result()
+                .expect("first item result")
+                .results()
+                .get_results()[0]
+                .get_ids(),
+            &crate::v2::types::Ids::Int64(vec![1])
+        );
+        assert_eq!(first.clone().into_result().is_ok(), true);
+        let second = &response.results()[1];
+        assert!(!second.ok());
+        assert!(second.result().is_none());
+        assert!(second.error().is_some());
+        assert!(second.clone().into_result().is_err());
+    }
+
+    #[test]
+    fn execute_dql_response_turns_an_inner_search_status_error_into_a_per_item_error() {
+        let mut inner = search_results_proto();
+        inner.status = Some(crate::proto::common::Status {
+            code: crate::proto::common::ErrorCode::UnexpectedError as i32,
+            reason: "inner boom".into(),
+            ..Default::default()
+        });
+        let item = milvus::DqlResult {
+            status: Some(crate::proto::common::Status {
+                code: crate::proto::common::ErrorCode::Success as i32,
+                ..Default::default()
+            }),
+            result: Some(milvus::dql_result::Result::Search(inner)),
+        };
+        let response = super::ExecuteDqlResponse::from_proto(
+            milvus::ExecuteDqlResponse {
+                status: Some(crate::proto::common::Status::default()),
+                results: vec![item],
+            },
+            1,
+        )
+        .expect("an inner status error becomes a per-item error, not a batch failure");
+        assert_eq!(response.len(), 1);
+        let item = &response.results()[0];
+        assert!(!item.ok());
+        assert!(item.result().is_none());
+        assert!(item
+            .error()
+            .expect("per-item error present")
+            .to_string()
+            .contains("inner boom"));
+    }
+
+    #[test]
+    fn execute_dql_response_rejects_result_count_mismatch_and_isolates_missing_payloads() {
+        let ok_result = milvus::DqlResult {
+            status: Some(crate::proto::common::Status {
+                code: crate::proto::common::ErrorCode::Success as i32,
+                ..Default::default()
+            }),
+            result: Some(milvus::dql_result::Result::Search(search_results_proto())),
+        };
+        let mismatch = milvus::ExecuteDqlResponse {
+            status: Some(crate::proto::common::Status::default()),
+            results: vec![ok_result.clone(), ok_result.clone()],
+        };
+        assert!(
+            super::ExecuteDqlResponse::from_proto(mismatch, 3).is_err(),
+            "result count must match request count"
+        );
+
+        let missing_payload = milvus::DqlResult {
+            status: Some(crate::proto::common::Status {
+                code: crate::proto::common::ErrorCode::Success as i32,
+                ..Default::default()
+            }),
+            result: None,
+        };
+        let response = super::ExecuteDqlResponse::from_proto(
+            milvus::ExecuteDqlResponse {
+                status: Some(crate::proto::common::Status::default()),
+                results: vec![missing_payload],
+            },
+            1,
+        )
+        .expect("an ok item without a payload becomes a per-item error, not a batch failure");
+        assert_eq!(response.len(), 1);
+        assert!(!response.results()[0].ok());
+        assert!(response.results()[0].error().is_some());
     }
 }

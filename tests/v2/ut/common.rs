@@ -2603,6 +2603,60 @@ impl MilvusService for MockMilvus {
         }
     );
     response_method_with!(
+        execute_dql,
+        pb::ExecuteDqlRequest,
+        pb::ExecuteDqlResponse,
+        |_service, request| {
+            let outer_failure = request.requests.iter().any(|item| {
+                matches!(
+                    &item.request,
+                    Some(pb::dql_request::Request::Search(search))
+                        if search.dsl.contains("fail_execute_dql_outer")
+                )
+            });
+            if outer_failure {
+                pb::ExecuteDqlResponse {
+                    status: Some(common::Status {
+                        code: common::ErrorCode::UnexpectedError as i32,
+                        reason: "outer boom".into(),
+                        ..Default::default()
+                    }),
+                    results: vec![],
+                }
+            } else {
+                pb::ExecuteDqlResponse {
+                    status: Some(success_status()),
+                    results: request
+                        .requests
+                        .into_iter()
+                        .map(|item| {
+                            let failed = matches!(
+                                &item.request,
+                                Some(pb::dql_request::Request::Search(search))
+                                    if search.dsl.contains("fail_execute_dql_item")
+                            );
+                            if failed {
+                                pb::DqlResult {
+                                    status: Some(common::Status {
+                                        code: common::ErrorCode::UnexpectedError as i32,
+                                        reason: "boom".into(),
+                                        ..Default::default()
+                                    }),
+                                    result: None,
+                                }
+                            } else {
+                                pb::DqlResult {
+                                    status: Some(success_status()),
+                                    result: Some(pb::dql_result::Result::Search(search_response())),
+                                }
+                            }
+                        })
+                        .collect(),
+                }
+            }
+        }
+    );
+    response_method_with!(
         hybrid_search,
         pb::HybridSearchRequest,
         pb::SearchResults,
