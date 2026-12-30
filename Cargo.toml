@@ -161,6 +161,10 @@ name = "v2_array"
 path = "examples/v2/array.rs"
 
 [[example]]
+name = "v2_calc_distance"
+path = "examples/v2/calc_distance.rs"
+
+[[example]]
 name = "v2_cdc"
 path = "examples/v2/cdc.rs"
 
