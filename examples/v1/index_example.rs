@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut schema = CollectionSchemaBuilder::new(COLLECTION_NAME, "Hello Milvus collection");
     schema
-        .add_field(FieldSchema::new_primary_int64("id", "", true)) // is_primary = true
+        .add_field(FieldSchema::new_primary_int64("id", "", false)) // auto_id = false, ids are provided by the user
         .add_field(FieldSchema::new_float_vector("embeddings", "", DIM))
         .add_field(FieldSchema::new_varchar("title", "", 64))
         .enable_dynamic_field();
@@ -52,19 +52,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Start inserting entities");
     let mut rng = rand::thread_rng();
 
+    let mut id_data = Vec::new();
     let mut embeddings_data = Vec::new();
     let mut title_data = Vec::new();
 
     for i in 1..=6 {
+        id_data.push(i as i64);
         embeddings_data.extend((0..DIM).map(|_| rng.gen::<f32>()));
         title_data.push(format!("t{}", i));
     }
 
+    let id_col = FieldColumn::new(schema.get_field("id").unwrap(), id_data);
     let embeddings_col = FieldColumn::new(schema.get_field("embeddings").unwrap(), embeddings_data);
     let title_col = FieldColumn::new(schema.get_field("title").unwrap(), title_data);
 
     let insert_result = client
-        .insert(COLLECTION_NAME, vec![embeddings_col, title_col], None)
+        .insert(
+            COLLECTION_NAME,
+            vec![id_col, embeddings_col, title_col],
+            None,
+        )
         .await?;
     println!("Inserting entities done");
     println!("Insert result: {:?}", insert_result);
@@ -96,9 +103,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index_names = client.list_indexes(COLLECTION_NAME, None).await?;
     println!("Index names for {}: {:?}", COLLECTION_NAME, index_names);
 
-    for index_name in &index_names {
-        let index_info = client.describe_index(COLLECTION_NAME, index_name).await?;
-        println!("Index info for index {}: {:?}", index_name, index_info);
+    for field_name in ["embeddings", "title"] {
+        let index_info = client.describe_index(COLLECTION_NAME, field_name).await?;
+        println!("Index info for field {}: {:?}", field_name, index_info);
     }
 
     println!("Start load collection");
